@@ -49,6 +49,17 @@ describe("a plugin's hash", () => {
     expect(pluginHash(await tree({ "b.txt": "1" }))).not.toBe(first);
   });
 
+  it("leaves out .jj at the root, and keeps a nested one", async () => {
+    const root = await tree({ "a.txt": "1" });
+    const first = pluginHash(root);
+    await mkdir(join(root, ".jj"));
+    await writeFile(join(root, ".jj", "repo"), "store");
+    expect(pluginHash(root)).toBe(first);
+    await mkdir(join(root, "sub", ".jj"), { recursive: true });
+    await writeFile(join(root, "sub", ".jj", "repo"), "store");
+    expect(pluginHash(root)).not.toBe(first);
+  });
+
   it("leaves out a symlink that leaves the plugin, and follows one that stays", async () => {
     const outside = await tree({ secret: "do not send" });
     const root = await tree({ "a.txt": "1" });

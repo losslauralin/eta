@@ -31,15 +31,15 @@ interface FileEntry {
 }
 
 /**
- * The files of a plugin, sorted. A symlink that leaves the plugin is left out (§4.1), and so is
- * `.git`, which is how a directory came here and not part of what it is.
+ * The files of a plugin, sorted. A symlink that leaves the plugin is left out (§4.1), and so are
+ * `.git` and `.jj`, which are how a directory came here and not part of what it is.
  */
 function pluginFiles(root: string): FileEntry[] {
   const files: FileEntry[] = [];
   const seen = new Set<string>();
   const walk = (dir: string, prefix: string): void => {
     for (const name of readdirSync(dir).sort()) {
-      if (prefix === "" && name === ".git") continue;
+      if (prefix === "" && (name === ".git" || name === ".jj")) continue;
       const path = join(dir, name);
       const rel = prefix === "" ? name : `${prefix}/${name}`;
       let real = path;
