@@ -568,7 +568,7 @@ export class FileWatchTriggerProvider implements TriggerProvider {
           : Buffer.isBuffer(rawFilename)
             ? rawFilename.toString("utf8")
             : null;
-      if (filename !== null && isGitRelativePath(filename)) return;
+      if (filename !== null && isVcsRelativePath(filename)) return;
       this.#scheduleDebounce(entry);
     };
 
@@ -834,7 +834,7 @@ export class FileWatchTriggerProvider implements TriggerProvider {
       entries.sort((a, b) => a.name.localeCompare(b.name));
 
       for (const dirent of entries) {
-        if (dirent.name === ".git") continue;
+        if (dirent.name === ".git" || dirent.name === ".jj") continue;
         visitedEntries += 1;
         if (visitedEntries > maxEntries) {
           throw new Error(
@@ -1355,7 +1355,7 @@ function matchesIgnore(
   relPath: string,
   ignorePatterns: readonly CompiledGlob[],
 ): boolean {
-  if (isGitRelativePath(relPath)) return true;
+  if (isVcsRelativePath(relPath)) return true;
   if (ignorePatterns.length === 0) return false;
   const segments = relPath.split("/");
   return ignorePatterns.some((pattern) => {
@@ -1383,8 +1383,10 @@ function matchesFilters(
   return includePatterns.some((pattern) => pattern.fullRegex.test(relPath));
 }
 
-function isGitRelativePath(relPath: string): boolean {
-  return normalizeRelPath(relPath).split("/").includes(".git");
+function isVcsRelativePath(relPath: string): boolean {
+  return normalizeRelPath(relPath)
+    .split("/")
+    .some((name) => name === ".git" || name === ".jj");
 }
 
 function normalizeRelPath(relPath: string): string {

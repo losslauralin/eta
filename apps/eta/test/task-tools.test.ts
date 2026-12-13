@@ -899,21 +899,16 @@ describe("the task tools", () => {
     const bola = await w.agent("Bola");
     const outsider = await w.agent("Outsider");
     const repoDir = await tempDir("eta-tools-repo-");
-    const gitEnv = {
-      ...process.env,
-      GIT_AUTHOR_NAME: "Test",
-      GIT_AUTHOR_EMAIL: "test@example.com",
-      GIT_COMMITTER_NAME: "Test",
-      GIT_COMMITTER_EMAIL: "test@example.com",
-    };
-    execFileSync("git", ["init", "-q", "-b", "main"], {
-      cwd: repoDir,
-      env: gitEnv,
-    });
-    execFileSync("git", ["commit", "-q", "--allow-empty", "-m", "init"], {
-      cwd: repoDir,
-      env: gitEnv,
-    });
+    const jj = (...args: string[]) =>
+      execFileSync("jj", ["--no-pager", "--color=never", ...args], {
+        cwd: repoDir,
+        encoding: "utf8",
+        stdio: ["ignore", "pipe", "pipe"],
+      }).trim();
+    jj("git", "init", "--colocate", ".");
+    jj("config", "set", "--repo", "user.name", "Test");
+    jj("config", "set", "--repo", "user.email", "test@example.com");
+    jj("commit", "-m", "init");
     const project = await w.project({ path: repoDir });
     const group = await w.group(project.id, [ada.id, bola.id], "review-flow");
     await w.watch(group.id);
@@ -1015,7 +1010,11 @@ describe("the task tools", () => {
     });
     expect(editedExplicit.isError).toBe(false);
     expect(editedExplicit.text).toContain("executed by Bola");
-    expect(editedExplicit.text).toContain("on branch feat/reviewed-draft");
+    expect(editedExplicit.text).toContain("isolated jj workspace");
+    expect(editedExplicit.text).toContain(
+      "suggested remote bookmark feat/reviewed-draft",
+    );
+    expect(editedExplicit.text).toContain("no local branch created");
 
     // Invalid assignee (non-member) is refused.
     const badAssignee = await callTool(bolaTools, "edit_draft_task", {
@@ -1074,7 +1073,11 @@ describe("the task tools", () => {
       task: `#${confirmed.task.number}`,
     });
     expect(inspected.isError).toBe(false);
-    expect(inspected.text).toContain("on branch feat/reviewed-draft");
+    expect(inspected.text).toContain("isolated jj workspace");
+    expect(inspected.text).toContain(
+      "suggested remote bookmark: feat/reviewed-draft",
+    );
+    expect(inspected.text).toContain("no local branch created");
     expect(confirmed.task.description).toContain("## Goal\n\nReviewed goal");
     expect(confirmed.task.description).toContain(
       "## Acceptance criteria\n\nReviewed acceptance",
@@ -1266,6 +1269,279 @@ describe("the task tools", () => {
     expect(convComment.description).toContain("wake: false");
     expect(runComment.description).toContain(
       "Your own comment never wakes you.",
+    );
+  });
+
+  it("updates removeDependencies and addDependencies atomically so a waiting run is not released mid-update", async () => {
+    const { models } = scriptedModels(() => say("ok"));
+    const w = await world({ models });
+    const ada = await w.agent("Ada");
+    const project = await w.project();
+    const group = await w.group(project.id, [ada.id]);
+    const actor = { kind: "agent", agentId: ada.id } as const;
+    const make = (
+      title: string,
+      extra: {
+        status?: string;
+        dependsOn?: { task: string; requireDone?: boolean }[];
+      } = {},
+    ) =>
+      w.host.product.board.create(
+        {
+          title,
+          description: title,
+          status: "backlog",
+          conversationId: group.id,
+          workspace: "local",
+          ...extra,
+        },
+        actor,
+      );
+    const runsOf = (id: string) => w.host.product.board.detail(id)!.runs;
+    const tools = new Map(
+      w.host.product.sessionHooks
+        .sessionTools({
+          meta: {
+            id: "atomic-update",
+            createdAt: 0,
+            cwd: project.path,
+            agentId: ada.id,
+            conversationId: group.id,
+          },
+          session: undefined as never,
+        })
+        .map((tool) => [tool.name, tool] as const),
+    );
+    const update = async (args: Record<string, unknown>) => {
+      const tool: KernelTool = tools.get("update_task")!;
+      const result = (await tool.execute(args, {
+        turn: 1,
+        toolCallId: "atomic-update",
+        signal: new AbortController().signal,
+        toolContext: {},
+      })) as { content: { text: string }[]; isError?: boolean };
+      return {
+        text: result.content.map((block) => block.text).join(""),
+        isError: result.isError === true,
+      };
+    };
+
+    const a = make("A");
+    const c = make("C");
+    const b = make("B", {
+      status: "todo",
+      dependsOn: [{ task: a.id }],
+    });
+    await until(() => runsOf(b.id).at(-1)?.queueReason === "waiting_deps");
+
+    // Removing A and adding C in one call must not open a moment where B waits for nothing.
+    const swapped = await update({
+      task: `#${b.number}`,
+      removeDependencies: [a.id],
+      addDependencies: [{ task: c.id }],
+    });
+    expect(swapped.isError).toBe(false);
+    expect(w.host.product.board.detail(b.id)!.dependsOn).toEqual([
+      expect.objectContaining({ number: c.number, state: "waiting" }),
+    ]);
+    expect(runsOf(b.id)).toHaveLength(1);
+    expect(runsOf(b.id).at(-1)).toMatchObject({
+      status: "queued",
+      queueReason: "waiting_deps",
+    });
+
+    // When the final dependency is resolved, the same atomic swap does release the run.
+    const e = make("E");
+    w.host.product.board.update(e.id, { status: "in_review" }, actor);
+    const d = make("D", {
+      status: "todo",
+      dependsOn: [{ task: a.id }],
+    });
+    await until(() => runsOf(d.id).at(-1)?.queueReason === "waiting_deps");
+    const released = await update({
+      task: `#${d.number}`,
+      removeDependencies: [a.id],
+      addDependencies: [{ task: e.id }],
+    });
+    expect(released.isError).toBe(false);
+    expect(w.host.product.board.detail(d.id)!.dependsOn).toEqual([
+      expect.objectContaining({ number: e.number, state: "resolved" }),
+    ]);
+    await until(() => runsOf(d.id).at(-1)?.status !== "queued");
+  });
+
+  it("rolls back the whole dependency batch when any edge is refused", async () => {
+    const { models } = scriptedModels(() => say("ok"));
+    const w = await world({ models });
+    const ada = await w.agent("Ada");
+    const project = await w.project();
+    const group = await w.group(project.id, [ada.id]);
+    const actor = { kind: "agent", agentId: ada.id } as const;
+    const make = (
+      title: string,
+      extra: {
+        status?: string;
+        dependsOn?: { task: string; requireDone?: boolean }[];
+      } = {},
+    ) =>
+      w.host.product.board.create(
+        {
+          title,
+          description: title,
+          status: "backlog",
+          conversationId: group.id,
+          workspace: "local",
+          ...extra,
+        },
+        actor,
+      );
+    const runsOf = (id: string) => w.host.product.board.detail(id)!.runs;
+    const tools = new Map(
+      w.host.product.sessionHooks
+        .sessionTools({
+          meta: {
+            id: "rollback-update",
+            createdAt: 0,
+            cwd: project.path,
+            agentId: ada.id,
+            conversationId: group.id,
+          },
+          session: undefined as never,
+        })
+        .map((tool) => [tool.name, tool] as const),
+    );
+    const update = async (args: Record<string, unknown>) => {
+      const tool: KernelTool = tools.get("update_task")!;
+      const result = (await tool.execute(args, {
+        turn: 1,
+        toolCallId: "rollback-update",
+        signal: new AbortController().signal,
+        toolContext: {},
+      })) as { content: { text: string }[]; isError?: boolean };
+      return {
+        text: result.content.map((block) => block.text).join(""),
+        isError: result.isError === true,
+      };
+    };
+
+    const a = make("A");
+    const c = make("C");
+    const e = make("E");
+    const cancelled = make("Cancelled");
+    w.host.product.board.update(cancelled.id, { status: "cancelled" }, actor);
+    const b = make("B", {
+      status: "todo",
+      dependsOn: [{ task: a.id }],
+    });
+    // C waits for B, so adding B -> C would close a cycle.
+    w.host.product.board.addDependency(c.id, b.id, {}, actor);
+    await until(() => runsOf(b.id).at(-1)?.queueReason === "waiting_deps");
+    const before = w.host.product.board.activity(b.id).length;
+
+    const missingTask = await update({
+      task: `#${b.number}`,
+      removeDependencies: [a.id],
+      addDependencies: [{ task: "#99" }],
+    });
+    expect(missingTask.isError).toBe(true);
+    expect(missingTask.text).toMatch(/no such task/);
+
+    const cycle = await update({
+      task: `#${b.number}`,
+      removeDependencies: [a.id],
+      addDependencies: [{ task: c.id }],
+    });
+    expect(cycle.isError).toBe(true);
+    expect(cycle.text).toMatch(/cycle/);
+
+    const missingEdge = await update({
+      task: `#${b.number}`,
+      removeDependencies: [e.id],
+      addDependencies: [{ task: e.id }],
+    });
+    expect(missingEdge.isError).toBe(true);
+    expect(missingEdge.text).toMatch(/does not wait for/);
+
+    const toCancelled = await update({
+      task: `#${b.number}`,
+      removeDependencies: [a.id],
+      addDependencies: [{ task: cancelled.id }],
+    });
+    expect(toCancelled.isError).toBe(true);
+    expect(toCancelled.text).toMatch(/cancelled/);
+
+    // Nothing of any refused batch survived: A is still B's only dependency and the run still waits.
+    expect(w.host.product.board.detail(b.id)!.dependsOn).toEqual([
+      expect.objectContaining({ number: a.number, state: "waiting" }),
+    ]);
+    expect(w.host.product.board.activity(b.id)).toHaveLength(before);
+    expect(runsOf(b.id)).toHaveLength(1);
+    expect(runsOf(b.id).at(-1)).toMatchObject({
+      status: "queued",
+      queueReason: "waiting_deps",
+    });
+  });
+
+  it("documents requireDone, addDependencies and status/start guardrails in the tool schema", async () => {
+    const { models } = scriptedModels(() => say("ok"));
+    const w = await world({ models, tasks: { runs: false } });
+    const ada = await w.agent("Ada");
+    const project = await w.project();
+    const group = await w.group(project.id, [ada.id]);
+    const tools = new Map(
+      w.host.product.sessionHooks
+        .sessionTools({
+          meta: {
+            id: "schema-guardrails",
+            createdAt: 0,
+            cwd: project.path,
+            agentId: ada.id,
+            conversationId: group.id,
+          },
+          session: undefined as never,
+        })
+        .map((tool) => [tool.name, tool] as const),
+    );
+    type JsonSchema = {
+      description?: string;
+      properties?: Record<string, JsonSchema>;
+      items?: JsonSchema;
+    };
+    const schemaOf = (name: string): JsonSchema =>
+      (tools.get(name) as unknown as { parameters?: JsonSchema } | undefined)
+        ?.parameters ?? {};
+
+    const update = schemaOf("update_task");
+    const requireDone =
+      update.properties?.addDependencies?.items?.properties?.requireDone
+        ?.description ?? "";
+    expect(requireDone).toContain("Defaults to false");
+    expect(requireDone).toContain("leave unset");
+    expect(requireDone).toContain("JJ concurrent");
+    expect(requireDone).toContain(
+      "foundation, contract or high-risk gate tasks",
+    );
+
+    const addDependencies =
+      update.properties?.addDependencies?.description ?? "";
+    expect(addDependencies).toContain("updates `requireDone` in place");
+    expect(addDependencies).toContain("no need to remove it first");
+
+    const status = update.properties?.status?.description ?? "";
+    expect(status).toContain(
+      "Moving backlog to todo does not create or queue a run",
+    );
+    expect(status).toContain("start: true");
+
+    const start = update.properties?.start?.description ?? "";
+    expect(start).toContain("Pass start: true");
+
+    const createRequireDone =
+      schemaOf("create_task").properties?.dependsOn?.items?.properties
+        ?.requireDone?.description ?? "";
+    expect(createRequireDone).toContain("Defaults to false");
+    expect(createRequireDone).toContain(
+      "foundation, contract or high-risk gate tasks",
     );
   });
 });

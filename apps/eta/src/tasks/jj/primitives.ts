@@ -20,11 +20,7 @@ import { posix } from "node:path";
 import { shellQuote } from "@eta/ssh";
 
 /** Flags every invocation carries: no pager, no colour, no question a model cannot answer. */
-const BASE_ARGS = [
-  "--no-pager",
-  "--color=never",
-  "--config=ui.interactive=false",
-];
+const BASE_ARGS = ["--no-pager", "--color=never"];
 
 /** Environment injected into every command: nothing may stop and wait for a human. */
 const JJ_ENV =
@@ -51,18 +47,14 @@ const REVISION_TEMPLATE = [
   '"\\n"',
 ].join(" ++ ");
 
-/** The description prefix that marks a megamerge as private bookkeeping, not a task's work. */
-export const PRIVATE_MEGAMERGE_PREFIX = "private: megamerge";
-
 /**
- * Newest non-empty change reachable from `@` that is not a private integration megamerge.
+ * Newest non-empty change reachable from `@` that is not a `private:*` bookkeeping commit.
  *
  * A repository with no remote and no `main` bookmark has `trunk() == root()`, so a task based on
  * `trunk()` would start from an empty history. `ancestors(@) & ~empty()` alone would instead put
- * the task on top of an unedited megamerge, which is private bookkeeping and a merge no track
- * has any business descending from.
+ * the task on top of a private bookkeeping commit, which is no place for a task to start from.
  */
-export const LOCAL_BASE_REVSET =
+const LOCAL_BASE_REVSET =
   "latest(ancestors(@) & ~empty() & ~description(glob:'private:*'), 1)";
 
 /** One revision as jj reports it. */
@@ -90,31 +82,25 @@ export interface JjTaskRevision {
   status: JjStatus;
   workingCopy: JjRevision | null;
   parent: JjRevision | null;
-  /** Newest non-empty change reachable from `@`: the task's produced revision. */
+  /** Newest change reachable from `@` that holds work: the task's produced revision. */
   head: JjRevision | null;
   /** The changes the produced revision descends from. */
   headParentChangeIds: string[];
-  /** The worker left non-empty edits in `@` instead of sealing them with `jj commit`/`jj squash`. */
+  /**
+   * The worker left edits in `@` instead of sealing them with `jj commit`/`jj squash`. eta's own
+   * files (`.eta/`) do not count: a `@` holding only those is a clean one.
+   */
   uncommittedWorkingCopy: boolean;
-}
-
-/** Whether an integration workspace still is a clean merge, and what leaked above it. */
-export interface IntegrationCleanliness {
-  /** The megamerge itself is an unedited, conflict-free merge. */
-  megamergeClean: boolean;
-  hasConflict: boolean;
-  dirty: boolean;
-  parentChangeIds: string[];
-  /** Non-empty descendants of `M`: an unfolded `@` or a stray commit `M -> C -> @(empty)`. */
-  strayChangeIds: string[];
-}
-
-/** Where `positionIntegrationWorkspace` left the integration workspace. */
-export interface IntegrationPositionResult {
-  megamergeChangeId: string;
-  parentChangeIds: string[];
-  /** The megamerge was created by this call. */
-  created: boolean;
+  /** The paths `@` still has unresolved conflicts at (empty when there are none). */
+  conflictFiles: string[];
+  /**
+   * The `.eta/` paths mixed into the task's sealed business changes (`baseChangeIds..head`, or
+   * `head` when there is no recorded base). A change that holds only `.eta/` is eta's own memory,
+   * not work, and is not reported here.
+   */
+  mixedEtaPaths: string[];
+  /** The sealed business change ids those `.eta/` paths are mixed into. */
+  mixedEtaChangeIds: string[];
 }
 
 /** Where a task workspace should start: a revset, or concrete change ids. */
@@ -123,7 +109,7 @@ export type EffectiveBase =
   | { kind: "parents"; changeIds: string[] };
 
 /** What went wrong in one `jj` invocation, with the command that produced it. */
-export class JjError extends Error {
+class JjError extends Error {
   readonly args: readonly string[];
   readonly stderr: string;
   readonly code: number;
@@ -147,6 +133,33 @@ export interface RunJjOptions {
   signal?: AbortSignal | undefined;
   /** Set to false to skip the automatic `workspace update-stale` retry. */
   retryStale?: boolean | undefined;
+  /**
+   * Read the commit graph without snapshotting a working copy. Every pure query in the project's
+   * own checkout carries it: a snapshot there would write the user's unsaved edits into a commit
+   * and move `default@` under them, which is not a query's business.
+   */
+  ignoreWorkingCopy?: boolean | undefined;
+}
+
+/**
+ * A workspace that cannot be settled as it stands: its working copy is stale, a change it rests on
+ * is divergent or gone, or its own changes do not come to one head. The message is what to tell the
+ * executor; `problem` is for the caller to tell these from a plain `jj` failure.
+ */
+export type JjWorkspaceProblem =
+  | "stale"
+  | "divergent"
+  | "missing-base"
+  | "ambiguous-head";
+
+export class JjWorkspaceError extends Error {
+  readonly problem: JjWorkspaceProblem;
+
+  constructor(problem: JjWorkspaceProblem, message: string) {
+    super(message);
+    this.name = "JjWorkspaceError";
+    this.problem = problem;
+  }
 }
 
 const looksLikeConflicts = (text: string): boolean =>
@@ -197,7 +210,13 @@ async function invokeJj(
   args: readonly string[],
   options: RunJjOptions,
 ): Promise<string> {
-  const result = await transport.run(jjScript(cwd, args), {
+  // The flag is global, so it goes before the subcommand; the error keeps naming the command the
+  // caller wrote, which is the one a human can repeat.
+  const effective =
+    options.ignoreWorkingCopy === true
+      ? ["--ignore-working-copy", ...args]
+      : args;
+  const result = await transport.run(jjScript(cwd, effective), {
     timeoutMs: options.timeoutMs ?? DEFAULT_TIMEOUT_MS,
     ...(options.signal === undefined ? {} : { signal: options.signal }),
   });
@@ -279,7 +298,7 @@ const resolvedPath = async (
  * `.jj/repo`. Hashing the pointer file would give every workspace its own lock, which is exactly
  * the race the lock exists to prevent, so the pointer is resolved to the repository it names.
  */
-export async function sharedRepositoryPath(
+async function sharedRepositoryPath(
   transport: SshTransport,
   repoRoot: string,
 ): Promise<string> {
@@ -308,7 +327,7 @@ export async function sharedRepositoryPath(
  * Re-entrant: when the current chain already holds the lock the callback runs directly, so a
  * locked primitive may be called from inside another.
  */
-export async function withRepoLock<T>(
+async function withRepoLock<T>(
   lockKey: string,
   transport: SshTransport,
   repoRoot: string,
@@ -416,6 +435,169 @@ export async function readWorkingCopy(
   return revision ?? null;
 }
 
+/** Separates the path list of one revision from the next one's, below it. */
+const PATHS_SEPARATOR = "\u001E";
+
+const CHANGED_PATHS_TEMPLATE = [
+  "change_id",
+  SEP,
+  `diff.files().map(|f| f.path()).join("${PATHS_SEPARATOR}")`,
+  '"\\n"',
+].join(" ++ ");
+
+/**
+ * The paths each revision of `revset` changes, by change id, in one `jj log`.
+ *
+ * A revision's diff is what says whether it holds work: an empty one has none, and one that only
+ * touches `.eta/` holds eta's own memory rather than the task's.
+ */
+export async function readChangedPaths(
+  transport: SshTransport,
+  cwd: string,
+  revset: string,
+  options: RunJjOptions = {},
+): Promise<Map<string, string[]>> {
+  const stdout = await runJj(
+    transport,
+    cwd,
+    ["log", "--no-graph", "-r", revset, "-T", CHANGED_PATHS_TEMPLATE],
+    options,
+  );
+  const paths = new Map<string, string[]>();
+  for (const line of stdout.split("\n")) {
+    const [changeId = "", list = ""] = line.split(FIELD_SEPARATOR);
+    if (changeId === "") continue;
+    paths.set(changeId, list === "" ? [] : list.split(PATHS_SEPARATOR));
+  }
+  return paths;
+}
+
+/** What a set of change ids came to: the one commit each names, and the ones that cannot be used. */
+export interface JjChangeLookup {
+  /** The commit each usable change id names. */
+  found: Map<string, JjRevision>;
+  /** Change ids more than one commit shares: `jj evolog` and a rebase decide which one wins. */
+  divergent: string[];
+  /** Change ids no commit carries any more (squashed, abandoned, or lost to a concurrent op). */
+  missing: string[];
+}
+
+/**
+ * Looks up change ids without failing on one that is gone, so a caller can decide: a `done`
+ * dependency the baseline now carries may be gone, a live one may not.
+ *
+ * `change_id(...)` matches every commit of a change id, so a divergent one comes back as several;
+ * `present(...)` makes a missing or malformed id an empty set instead of an error, because a
+ * lookup is not a mutation and an abandoned dependency must not fail the read.
+ */
+export async function lookupChanges(
+  transport: SshTransport,
+  cwd: string,
+  changeIds: readonly string[],
+  options: RunJjOptions = {},
+): Promise<JjChangeLookup> {
+  const wanted = [...new Set(changeIds.map((id) => id.trim()))].filter(
+    (id) => id !== "",
+  );
+  const found = new Map<string, JjRevision>();
+  const divergent: string[] = [];
+  const missing: string[] = [];
+  if (wanted.length === 0) return { found, divergent, missing };
+  // `change_id(...)` rather than the bare id: a divergent change id cannot be logged as a
+  // revision at all ("Change ID is divergent"), and reading it is how divergence is found.
+  const revisions = await readRevisions(
+    transport,
+    cwd,
+    wanted.map((id) => `present(change_id(${JSON.stringify(id)}))`).join(" | "),
+    options,
+  );
+  for (const id of wanted) {
+    const matches = revisions.filter(
+      (revision) =>
+        revision.changeId === id || revision.changeId.startsWith(id),
+    );
+    if (matches.length === 0) missing.push(id);
+    else if (matches.length > 1) divergent.push(id);
+    else found.set(id, matches[0]!);
+  }
+  return { found, divergent, missing };
+}
+
+/** The one revision a revset names, or an error saying how many it named instead. */
+export async function singleRevision(
+  transport: SshTransport,
+  cwd: string,
+  revset: string,
+  options: RunJjOptions = {},
+): Promise<JjRevision> {
+  const revisions = await readRevisions(transport, cwd, revset, options);
+  if (revisions.length === 1) return revisions[0]!;
+  throw new Error(
+    revisions.length === 0
+      ? `\`${revset}\` names no revision`
+      : `\`${revset}\` names ${revisions.length} revisions, and one base is needed (name one commit, or use \`heads(...)\`)`,
+  );
+}
+
+/** The heads of a set of revisions: what a task's `@` is placed on, without duplicate ancestry. */
+export async function headsOf(
+  transport: SshTransport,
+  cwd: string,
+  revisions: readonly string[],
+  options: RunJjOptions = {},
+): Promise<JjRevision[]> {
+  if (revisions.length === 0)
+    throw new Error("no revision to start a workspace from");
+  const revset = `heads(${revisions.join(" | ")})`;
+  const heads = await readRevisions(transport, cwd, revset, options);
+  if (heads.length === 0)
+    throw new Error(
+      `\`${revset}\` is empty: nothing to start a workspace from`,
+    );
+  return heads;
+}
+
+/** The divergent commits among `revset`, by change id: one change id, several commits. */
+async function readDivergentChanges(
+  transport: SshTransport,
+  cwd: string,
+  revset = "::@",
+  options: RunJjOptions = {},
+): Promise<JjRevision[]> {
+  return await readRevisions(
+    transport,
+    cwd,
+    `divergent() & (${revset})`,
+    options,
+  );
+}
+
+/**
+ * The paths `@` still has unresolved conflicts at. Runs in the task's own workspace, after a
+ * snapshot, so it reads what is on disk.
+ */
+export async function readConflictFiles(
+  transport: SshTransport,
+  cwd: string,
+  options: RunJjOptions = {},
+): Promise<string[]> {
+  const stdout = await runJj(
+    transport,
+    cwd,
+    ["resolve", "--list"],
+    options,
+  ).catch((error: unknown) => {
+    // No conflicts is `jj resolve`'s own failure ("No conflicts found at this revision").
+    if (error instanceof JjError && /no conflicts/i.test(error.message))
+      return "";
+    throw error;
+  });
+  return stdout
+    .split("\n")
+    .map((line) => line.split(/\s{2,}/)[0]?.trim() ?? "")
+    .filter((path) => path !== "");
+}
+
 export async function inspectStatus(
   transport: SshTransport,
   cwd: string,
@@ -433,6 +615,87 @@ export async function inspectStatus(
  * The paths `@` changes, for the "not delivered yet" note. eta's own project memory
  * (`.eta/`, which the harness writes where the session works) is not the work.
  */
+/**
+ * Whether a path is the task's work. eta's own project memory (`.eta/`, which the harness writes
+ * where the session works) is not: it rides along in the task's workspace and must never be what
+ * the task is said to have produced.
+ */
+const isBusinessPath = (path: string): boolean =>
+  !path.split("/").includes(".eta");
+
+/** The `.eta/` paths each mixed business change carries, by change id. */
+async function mixedEtaByChange(
+  transport: SshTransport,
+  cwd: string,
+  changeIds: readonly string[],
+  options: RunJjOptions,
+): Promise<Map<string, string[]>> {
+  const mixed = new Map<string, string[]>();
+  if (changeIds.length === 0) return mixed;
+  const paths = await readChangedPaths(
+    transport,
+    cwd,
+    changeIds.join(" | "),
+    options,
+  );
+  for (const changeId of changeIds) {
+    const list = paths.get(changeId) ?? [];
+    if (!list.some(isBusinessPath)) continue;
+    const eta = list.filter((path) => !isBusinessPath(path)).sort();
+    if (eta.length > 0) mixed.set(changeId, eta);
+  }
+  return mixed;
+}
+
+/**
+ * The `.eta/` paths carried by sealed business changes among `changeIds`.
+ *
+ * A business change is one that changes at least one path that is not eta's own: one that holds
+ * only `.eta/` is eta's memory, not the task's work, and is left out. A business change that also
+ * touches `.eta/` is the mix this reports, with the concrete `.eta/` paths it carries.
+ */
+export async function findMixedEtaPaths(
+  transport: SshTransport,
+  cwd: string,
+  changeIds: readonly string[],
+  options: RunJjOptions = {},
+): Promise<string[]> {
+  const mixed = await mixedEtaByChange(transport, cwd, changeIds, options);
+  return [...new Set([...mixed.values()].flat())].sort();
+}
+
+/**
+ * The `.eta/` paths the task's sealed changes carry, bounded by `baseChangeIds` when they are
+ * recorded and by `head` alone otherwise, with the change ids they are mixed into.
+ */
+async function mixedEtaPathsOf(
+  transport: SshTransport,
+  cwd: string,
+  head: JjRevision,
+  baseChangeIds: readonly string[],
+  options: RunJjOptions,
+): Promise<{ paths: string[]; changeIds: string[] }> {
+  let changeIds: string[];
+  if (baseChangeIds.length === 0) changeIds = [head.changeId];
+  else {
+    const candidates = await readRevisions(
+      transport,
+      cwd,
+      `(${baseChangeIds.join(" | ")})..${head.changeId}`,
+      options,
+    );
+    const ids = new Set(candidates.map((candidate) => candidate.changeId));
+    // `head` is the produced change itself: include it even if a revset edge left it out.
+    ids.add(head.changeId);
+    changeIds = [...ids];
+  }
+  const mixed = await mixedEtaByChange(transport, cwd, changeIds, options);
+  return {
+    paths: [...new Set([...mixed.values()].flat())].sort(),
+    changeIds: [...mixed.keys()].sort(),
+  };
+}
+
 export async function listChangedFiles(
   transport: SshTransport,
   cwd: string,
@@ -448,7 +711,7 @@ export async function listChangedFiles(
     .split("\n")
     .map((line) => line.trim())
     .filter((line) => line !== "")
-    .filter((file) => !file.split("/").includes(".eta"));
+    .filter(isBusinessPath);
 }
 
 export async function hasGitRemote(
@@ -467,7 +730,7 @@ export async function hasGitRemote(
 
 /**
  * How many mutable changes up to `tipChangeId` no remote bookmark contains: what the user cannot
- * see from outside this machine. Private megamerges are bookkeeping, not deliverable work.
+ * see from outside this machine. A `private:*` bookkeeping commit is not deliverable work.
  */
 export async function countUnpushedChanges(
   transport: SshTransport,
@@ -485,13 +748,19 @@ export async function countUnpushedChanges(
   return stdout.split("\n").filter((line) => line.trim() !== "").length;
 }
 
-/** Creates a `jj` workspace and returns the directory it was made at. */
+/**
+ * Creates a `jj` workspace and returns the directory it was made at.
+ *
+ * `parents` are the revisions the new working copy is placed on: one, or several for a task that
+ * depends on several changes at once (`-r <p1> -r <p2> ...` makes `@` their merge).
+ */
 export async function addWorkspace(
   transport: SshTransport,
   lockKey: string,
   repoRoot: string,
   directory: string,
   name: string,
+  parents: readonly string[],
   options: RunJjOptions = {},
 ): Promise<string> {
   return withRepoLock(lockKey, transport, repoRoot, async () => {
@@ -508,7 +777,14 @@ export async function addWorkspace(
     await runJj(
       transport,
       repoRoot,
-      ["workspace", "add", directory, "--name", name],
+      [
+        "workspace",
+        "add",
+        directory,
+        "--name",
+        name,
+        ...parents.flatMap((parent) => ["-r", parent]),
+      ],
       options,
     );
     return resolvedPath(transport, directory);
@@ -523,6 +799,12 @@ export async function forgetWorkspace(
   name: string,
   options: RunJjOptions = {},
 ): Promise<void> {
+  // The main workspace is where the user works: forgetting it would take the project's own
+  // checkout out of its repository, so the name is refused here rather than left to `jj`.
+  if (name === "default")
+    throw new Error(
+      `refusing to forget the default workspace of ${repoRoot}: it is the project's own checkout`,
+    );
   await withRepoLock(lockKey, transport, repoRoot, async () => {
     try {
       await runJj(transport, repoRoot, ["workspace", "forget", name], options);
@@ -584,408 +866,283 @@ export async function resolveEffectiveBase(
   return { kind: "revset", revset: "root()" };
 }
 
-/** True when the change is the untouched, empty megamerge this code may abandon on its own. */
-export function isAbandonableMegamerge(revision: JjRevision): boolean {
-  return (
-    revision.description.startsWith(PRIVATE_MEGAMERGE_PREFIX) &&
-    revision.empty &&
-    !revision.conflict
-  );
-}
-
 /**
- * Drops a megamerge this code created, refusing anything else.
- *
- * Only an empty, conflict-free `private: megamerge` qualifies: abandoning a hand-edited
- * megamerge or an ordinary task commit would silently destroy work.
+ * Moves a workspace's blank `@` onto the given parents: what a rerun does when its dependencies
+ * have produced new changes since the workspace was made.
  */
-export async function abandonPrivateMegamerge(
-  transport: SshTransport,
-  lockKey: string,
-  cwd: string,
-  changeId: string,
-  options: RunJjOptions = {},
-): Promise<boolean> {
-  return withRepoLock(lockKey, transport, cwd, async () => {
-    const [revision] = await readRevisions(
-      transport,
-      cwd,
-      changeId,
-      options,
-    ).catch((error: unknown) => {
-      if (error instanceof JjError) return [] as JjRevision[];
-      throw error;
-    });
-    if (revision === undefined || !isAbandonableMegamerge(revision))
-      return false;
-    await runJj(transport, cwd, ["abandon", changeId], options);
-    return true;
-  });
-}
-
-/** Points a track workspace's blank `@` at the given base. */
 export async function positionTrackWorkspace(
   transport: SshTransport,
   lockKey: string,
   workspaceDir: string,
-  base: EffectiveBase,
+  parents: readonly string[],
   options: RunJjOptions = {},
 ): Promise<void> {
   await withRepoLock(lockKey, transport, workspaceDir, async () => {
-    const parents = base.kind === "revset" ? [base.revset] : base.changeIds;
     await runJj(transport, workspaceDir, ["new", ...parents], options);
   });
 }
 
-const parentChangeIds = async (
-  transport: SshTransport,
-  cwd: string,
-  changeId: string,
-  options: RunJjOptions,
-): Promise<string[]> =>
-  (await readRevisions(transport, cwd, `parents(${changeId})`, options)).map(
-    (entry) => entry.changeId,
-  );
-
 /**
- * Positions an integration workspace on its megamerge and leaves a blank `@` above it.
- *
- * With an existing megamerge the change is rebased with `--source` (`-s`), never `-r`: every
- * descendant of `M` — the blank `@` and anything a worker put above it — is carried along, so a
- * second task attaching a parent cannot leave a workspace pointing at an orphaned old `M`.
+ * Drops the commits a revset names. Used only for a rerun's own orphaned work, and only after the
+ * caller has seen that no live workspace is built on it: abandoning a change another task sits on
+ * would leave that task stale for no reason.
  */
-export async function positionIntegrationWorkspace(
+export async function abandonChanges(
   transport: SshTransport,
   lockKey: string,
-  workspaceDir: string,
-  parents: readonly string[],
-  label: string,
-  existingMegamergeId: string | null,
+  cwd: string,
+  revset: string,
   options: RunJjOptions = {},
-): Promise<IntegrationPositionResult> {
-  return withRepoLock(lockKey, transport, workspaceDir, async () => {
-    if (existingMegamergeId !== null) {
-      const current = await parentChangeIds(
-        transport,
-        workspaceDir,
-        existingMegamergeId,
-        options,
-      );
-      const added = parents.filter((parent) => !current.includes(parent));
-      if (added.length > 0) {
-        const destination = [...current, ...added].join(" | ");
+): Promise<void> {
+  await withRepoLock(lockKey, transport, cwd, async () => {
+    await runJj(transport, cwd, ["abandon", revset], options);
+  });
+}
+
+/**
+ * Drops a commit that held nothing but eta's own files and that nothing points to any more.
+ *
+ * eta writes its project memory where the session works, so `jj` snapshots `.eta/` into a working
+ * copy commit of its own. `jj workspace forget` discards only a completely empty `@`, so that
+ * snapshot would stay behind as a commit nothing has any use for. It goes only when the graph says
+ * it is nobody's: still there and mutable, with no child, no bookmark and no other workspace's `@`
+ * on it. Everything else is kept, because it is either work or something a task still sits on.
+ *
+ * `--ignore-working-copy` throughout: the commits it asks about are read without writing a
+ * snapshot of whichever workspace the command runs in, and `abandon` only rewrites the commit it
+ * names.
+ */
+export async function abandonUnreferencedCommit(
+  transport: SshTransport,
+  lockKey: string,
+  cwd: string,
+  commitId: string,
+  options: RunJjOptions = {},
+): Promise<boolean> {
+  return await withRepoLock(lockKey, transport, cwd, async () => {
+    const readOptions: RunJjOptions = { ...options, ignoreWorkingCopy: true };
+    const matching = async (revset: string): Promise<string[]> =>
+      (
         await runJj(
           transport,
-          workspaceDir,
-          [
-            "rebase",
-            "-s",
-            existingMegamergeId,
-            "-o",
-            destination,
-            "--simplify-parents",
-          ],
-          options,
-        );
-      }
-      const [workingCopy] = await readRevisions(
-        transport,
-        workspaceDir,
-        "@",
-        options,
-      );
-      if (
-        workingCopy === undefined ||
-        !workingCopy.parentChangeIds.includes(existingMegamergeId)
-      ) {
-        await runJj(
-          transport,
-          workspaceDir,
-          ["new", existingMegamergeId],
-          options,
-        );
-      }
-      const megamerge = (
-        await readRevisions(
-          transport,
-          workspaceDir,
-          existingMegamergeId,
-          options,
+          cwd,
+          ["log", "--no-graph", "-r", revset, "-T", "commit_id"],
+          readOptions,
         )
-      )[0];
-      return {
-        megamergeChangeId: existingMegamergeId,
-        parentChangeIds: megamerge?.parentChangeIds ?? current,
-        created: false,
-      };
-    }
-
-    if (parents.length === 0) {
-      throw new Error(
-        "An integration task needs at least one resolved prerequisite change.",
-      );
-    }
-    await runJj(
-      transport,
-      workspaceDir,
-      [
-        "new",
-        ...parents,
-        "-m",
-        `${PRIVATE_MEGAMERGE_PREFIX}: ${label}`.trimEnd(),
-      ],
-      options,
-    );
-    const [megamerge] = await readRevisions(
-      transport,
-      workspaceDir,
-      "@",
-      options,
-    );
-    if (megamerge === undefined)
-      throw new Error("jj did not report the created megamerge change.");
-    await runJj(transport, workspaceDir, ["new"], options);
-    return {
-      megamergeChangeId: megamerge.changeId,
-      parentChangeIds: megamerge.parentChangeIds,
-      created: true,
-    };
+      )
+        .split("\n")
+        .map((line) => line.trim())
+        .filter((line) => line !== "");
+    // Naming the commit id makes jj answer for a hidden one too, so this says what the commit is
+    // now, and an already abandoned commit simply falls out of the abandon below.
+    if ((await matching(`${commitId} & mutable()`)).length === 0) return false;
+    if ((await matching(`children(${commitId})`)).length > 0) return false;
+    if (
+      (await matching(`${commitId} & (bookmarks() | working_copies())`))
+        .length > 0
+    )
+      return false;
+    await runJj(transport, cwd, ["abandon", commitId], readOptions);
+    return true;
   });
 }
 
-/**
- * Rebases an existing megamerge onto a new parent set, computed from change ids.
- *
- * `-s` again: the megamerge's descendants keep following it. Returns the parents it now has.
- */
-export async function setMegamergeParents(
+/** How far up `@`'s history the no-bases head search walks before giving up. */
+const MAX_ANCESTOR_STEPS = 64;
+
+/** The candidates that change at least one path that is not eta's own. */
+async function businessAmong(
   transport: SshTransport,
-  lockKey: string,
   cwd: string,
-  megamergeChangeId: string,
-  parents: readonly string[],
-  options: RunJjOptions = {},
-): Promise<string[]> {
-  return withRepoLock(lockKey, transport, cwd, async () => {
-    const unique = [
-      ...new Set(parents.filter((parent) => parent !== megamergeChangeId)),
+  candidates: readonly JjRevision[],
+  options: RunJjOptions,
+): Promise<JjRevision[]> {
+  if (candidates.length === 0) return [];
+  const paths = await readChangedPaths(
+    transport,
+    cwd,
+    candidates.map((candidate) => candidate.changeId).join(" | "),
+    options,
+  );
+  return candidates.filter((candidate) =>
+    (paths.get(candidate.changeId) ?? []).some(isBusinessPath),
+  );
+}
+
+/** The newest change under `@` that holds real work, when no base was recorded to bound the walk. */
+async function topBusinessChange(
+  transport: SshTransport,
+  cwd: string,
+  options: RunJjOptions,
+): Promise<JjRevision[]> {
+  let frontier = await readRevisions(
+    transport,
+    cwd,
+    "heads(::@ ~ empty())",
+    options,
+  );
+  for (let step = 0; step < MAX_ANCESTOR_STEPS; step++) {
+    if (frontier.length === 0) return [];
+    const business = await businessAmong(transport, cwd, frontier, options);
+    if (business.length > 0) return business;
+    const parents = [
+      ...new Set(frontier.flatMap((revision) => revision.parentChangeIds)),
     ];
-    const current = await parentChangeIds(
-      transport,
-      cwd,
-      megamergeChangeId,
-      options,
-    );
-    const same =
-      unique.length === current.length &&
-      unique.every((parent) => current.includes(parent));
-    if (same) return current;
-    if (unique.length === 0) {
-      throw new Error("A megamerge change needs at least one parent.");
-    }
-    await runJj(
-      transport,
-      cwd,
-      [
-        "rebase",
-        "-s",
-        megamergeChangeId,
-        "-o",
-        unique.join(" | "),
-        "--simplify-parents",
-      ],
-      options,
-    );
-    return unique;
-  });
-}
-
-/** Adds parents to a megamerge without touching the tracks themselves. */
-export async function attachToMegamerge(
-  transport: SshTransport,
-  lockKey: string,
-  cwd: string,
-  megamergeChangeId: string,
-  taskChangeIds: readonly string[],
-  options: RunJjOptions = {},
-): Promise<string[]> {
-  // Reading the current parents and writing the new set happen under one lock: two tasks that
-  // settle at the same moment would otherwise each write a set computed before the other's
-  // attach, and one of them would silently lose its parent.
-  return withRepoLock(lockKey, transport, cwd, async () => {
-    const current = await parentChangeIds(
-      transport,
-      cwd,
-      megamergeChangeId,
-      options,
-    );
-    return setMegamergeParents(
-      transport,
-      lockKey,
-      cwd,
-      megamergeChangeId,
-      [...current, ...taskChangeIds],
-      options,
-    );
-  });
+    frontier =
+      parents.length === 0
+        ? []
+        : await readRevisions(
+            transport,
+            cwd,
+            parents.map((parent) => `present(${parent})`).join(" | "),
+            options,
+          );
+  }
+  return [];
 }
 
 /**
- * Drops the given tracks from a megamerge while the tracks themselves stay.
+ * What a task's workspace produced: the heads of the non-empty changes after `bases`, leaving out
+ * the ones that hold nothing but eta's own memory.
  *
- * Refuses the last parent: a megamerge with none is a change with no content, which cannot be
- * represented as a merge.
+ * Not `@-`: a worker that resolved a conflict and then layered the task's work on it produced two
+ * changes, and `@` may be non-empty (unsealed) or hold only `.eta/`. The revset says it instead:
+ * everything `@` descends from that the bases do not, minus the empty ones.
  */
-export async function detachFromMegamerge(
+async function businessHeads(
   transport: SshTransport,
-  lockKey: string,
   cwd: string,
-  megamergeChangeId: string,
-  taskChangeIds: readonly string[],
-  options: RunJjOptions = {},
-): Promise<string[]> {
-  return withRepoLock(lockKey, transport, cwd, async () => {
-    const current = await parentChangeIds(
-      transport,
-      cwd,
-      megamergeChangeId,
-      options,
+  bases: readonly string[],
+  options: RunJjOptions,
+): Promise<JjRevision[]> {
+  if (bases.length === 0)
+    return await topBusinessChange(transport, cwd, options);
+  const lookup = await lookupChanges(transport, cwd, bases, options);
+  if (lookup.divergent.length > 0)
+    throw new JjWorkspaceError(
+      "divergent",
+      `The workspace is based on ${lookup.divergent.join(", ")}, which is divergent: several commits share its change id. Run \`jj evolog\` and \`jj log -r 'divergent()'\`, decide which commit is the real one, and \`jj describe\`/\`jj rebase\` it into one before delivering. Do not run \`jj workspace update-stale\` on another task's workspace.`,
     );
-    const remaining = current.filter(
-      (parent) => !taskChangeIds.includes(parent),
+  if (lookup.missing.length > 0)
+    throw new JjWorkspaceError(
+      "missing-base",
+      `The workspace is based on ${lookup.missing.join(", ")}, which no commit carries any more: the upstream change was squashed or abandoned while this workspace was open. Check \`jj evolog\` for the base and \`jj op log\` for the rewrite, and rebase this workspace's work onto what the upstream produced now (\`jj rebase -s <this change> -d <new upstream>\`). Do not run \`jj workspace update-stale\` on another task's workspace.`,
     );
-    if (remaining.length === 0) {
-      throw new Error("Detaching would leave the megamerge without a parent.");
-    }
-    return setMegamergeParents(
-      transport,
-      lockKey,
-      cwd,
-      megamergeChangeId,
-      remaining,
-      options,
-    );
-  });
+  const range = `(${bases.join(" | ")})::@ ~ (${bases.join(" | ")}) ~ empty()`;
+  const candidates = await readRevisions(transport, cwd, range, options);
+  const business = await businessAmong(transport, cwd, candidates, options);
+  if (business.length === 0) return [];
+  return await readRevisions(
+    transport,
+    cwd,
+    `heads(${business.map((change) => change.changeId).join(" | ")})`,
+    options,
+  );
 }
 
 /**
- * Fetches (when there is a remote) and rebases every mutable root onto `trunk()`.
+ * Snapshots the workspace and reports the change a task produced.
  *
- * The one place a project-wide rewrite happens, and it is deliberately blunt: `-s roots(...)`
- * with `--simplify-parents` moves each stack as a unit instead of replaying commits one by one,
- * which is what keeps megamerge parents recognized after the move.
+ * `baseChangeIds` is the boundary of the task's own work: everything from those changes up to `@`
+ * is the task's, and what came before them is the project's. Settlement passes it from the recorded
+ * state; a caller that has no state (a bare workspace) gets the newest real change under `@`.
+ *
+ * A stale working copy, a divergent change in the task's history and a base that is gone are
+ * reported as `JjWorkspaceError`, never repaired here: repairing is what would silently move work
+ * another task may be looking at.
  */
-export async function restackProject(
-  transport: SshTransport,
-  lockKey: string,
-  cwd: string,
-  options: RunJjOptions = {},
-): Promise<{ fetched: boolean; rebased: boolean }> {
-  return withRepoLock(lockKey, transport, cwd, async () => {
-    const fetched = await hasGitRemote(transport, cwd, options);
-    if (fetched) await runJj(transport, cwd, ["git", "fetch"], options);
-    const roots = await readRevisions(
-      transport,
-      cwd,
-      "roots(trunk()..) & mutable()",
-      options,
-    );
-    if (roots.length === 0) return { fetched, rebased: false };
-    await runJj(
-      transport,
-      cwd,
-      [
-        "rebase",
-        "-s",
-        "roots(trunk()..) & mutable()",
-        "-o",
-        "trunk()",
-        "--simplify-parents",
-      ],
-      options,
-    );
-    return { fetched, rebased: true };
-  });
-}
-
-/** Snapshots the workspace and reports the change a task produced. */
 export async function captureTaskRevision(
   transport: SshTransport,
   workspaceDir: string,
-  options: RunJjOptions = {},
+  options: RunJjOptions & {
+    baseChangeIds?: readonly string[] | undefined;
+  } = {},
 ): Promise<JjTaskRevision> {
-  const status = await inspectStatus(transport, workspaceDir, options);
-  const [current] = await readRevisions(transport, workspaceDir, "@", options);
-  const [parent] = await readRevisions(transport, workspaceDir, "@-", options);
-  let head: JjRevision | null = null;
-  if (current !== undefined && !current.empty) head = current;
-  else if (parent !== undefined && !parent.empty) head = parent;
-  else {
-    const [latest] = await readRevisions(
-      transport,
-      workspaceDir,
-      "latest(ancestors(@) & ~empty(), 1)",
-      options,
+  // Every read here reports a stale working copy rather than repairing it: repairing is what a
+  // call that means to change the workspace (a run starting) does, not one that looks at it.
+  const readOptions: typeof options = { ...options, retryStale: false };
+  const status = await inspectStatus(
+    transport,
+    workspaceDir,
+    readOptions,
+  ).catch((error: unknown) => {
+    const message = error instanceof Error ? `${error.message}` : String(error);
+    if (error instanceof JjError && staleWorkingCopy(message))
+      throw new JjWorkspaceError(
+        "stale",
+        `The workspace ${workspaceDir} is stale: a change it sits on was rewritten after it was checked out. Look at \`jj evolog\` and \`jj st\` in it and decide what its base is now; \`jj workspace update-stale\` accepts the new commit, but check the result for divergence before you continue. Do not repair another task's workspace from here.`,
+      );
+    throw error;
+  });
+
+  const [current] = await readRevisions(
+    transport,
+    workspaceDir,
+    "@",
+    readOptions,
+  );
+  const [parent] = await readRevisions(
+    transport,
+    workspaceDir,
+    "@-",
+    readOptions,
+  );
+  const divergent = await readDivergentChanges(
+    transport,
+    workspaceDir,
+    "::@",
+    readOptions,
+  );
+  if (divergent.length > 0)
+    throw new JjWorkspaceError(
+      "divergent",
+      `The workspace holds divergent history (${[...new Set(divergent.map((change) => change.changeId))].join(", ")} have several commits each). Run \`jj evolog\` and \`jj log -r 'divergent()'\`, pick the commit that is the real one, and \`jj describe\`/\`jj rebase\` it into one before delivering.`,
     );
-    head = latest ?? null;
-  }
+
+  // A worker that follows the native flow (`jj commit` or `jj squash`) leaves `@` empty, so the
+  // paths `@` changes are what say whether the edits were sealed. eta's own project memory is the
+  // exception: the harness writes `.eta/` where the session works, jj snapshots it into `@`, and
+  // a `@` holding nothing else is a clean one.
+  const changed =
+    current === undefined || current.empty
+      ? []
+      : await listChangedFiles(transport, workspaceDir, readOptions);
+  const uncommittedWorkingCopy = changed.length > 0;
+  const heads = await businessHeads(
+    transport,
+    workspaceDir,
+    options.baseChangeIds ?? [],
+    readOptions,
+  );
+  if (heads.length > 1)
+    throw new JjWorkspaceError(
+      "ambiguous-head",
+      `The workspace's work comes to ${heads.length} heads (${heads.map((head) => head.changeId).join(", ")}) rather than one chain: a task downstream of it would only get one of them. Fold them into one change with \`jj squash -- ~.eta\` (or \`jj rebase\`) so \`@\` sits on a single result, then deliver.`,
+    );
+  const head = heads[0] ?? null;
+  const hasConflict = status.hasConflict || current?.conflict === true;
+  const mixedEta =
+    head === null
+      ? { paths: [], changeIds: [] }
+      : await mixedEtaPathsOf(
+          transport,
+          workspaceDir,
+          head,
+          options.baseChangeIds ?? [],
+          readOptions,
+        );
   return {
     status,
     workingCopy: current ?? null,
     parent: parent ?? null,
     head,
     headParentChangeIds: head?.parentChangeIds ?? [],
-    // A worker that follows the native flow (`jj commit` or `jj squash`) leaves `@` empty, so a
-    // non-empty `@` means the edits were never sealed into `@-`.
-    uncommittedWorkingCopy: current !== undefined && !current.empty,
-  };
-}
-
-/**
- * For an integration workspace: is the megamerge still a clean merge, and what leaked above it?
- *
- * A clean merge keeps its own diff empty — every byte comes from its parents. Every non-empty
- * descendant of `M` is stray: a megamerge may only borrow content from its parents. The
- * descendant revset is what catches `M -> C -> @(empty)`, where a worker committed above the
- * megamerge and both `M` and `@` still look empty.
- */
-export async function checkIntegrationCleanliness(
-  transport: SshTransport,
-  workspaceDir: string,
-  megamergeChangeId: string,
-  options: RunJjOptions = {},
-): Promise<IntegrationCleanliness> {
-  const [megamerge] = await readRevisions(
-    transport,
-    workspaceDir,
-    megamergeChangeId,
-    options,
-  );
-  const [workingCopy] = await readRevisions(
-    transport,
-    workspaceDir,
-    "@",
-    options,
-  );
-  const strayRevisions = await readRevisions(
-    transport,
-    workspaceDir,
-    `${megamergeChangeId}+:: ~ empty()`,
-    options,
-  );
-  const strayChangeIds = strayRevisions.map((revision) => revision.changeId);
-  const megamergeClean =
-    megamerge !== undefined && megamerge.empty && !megamerge.conflict;
-  return {
-    megamergeClean,
-    hasConflict:
-      megamerge?.conflict === true ||
-      workingCopy?.conflict === true ||
-      strayRevisions.some((revision) => revision.conflict),
-    // A missing megamerge (deleted or never created) is dirty too: there is nothing to review.
-    dirty: !megamergeClean || strayChangeIds.length > 0,
-    parentChangeIds: megamerge?.parentChangeIds ?? [],
-    strayChangeIds,
+    uncommittedWorkingCopy,
+    conflictFiles: hasConflict
+      ? await readConflictFiles(transport, workspaceDir, readOptions)
+      : [],
+    mixedEtaPaths: mixedEta.paths,
+    mixedEtaChangeIds: mixedEta.changeIds,
   };
 }
 
@@ -1019,43 +1176,4 @@ export async function updateStaleWorkspace(
       `${result.stdout}\n${result.stderr}`,
     );
   });
-}
-
-/** Changes the description of one change, by change id. */
-export async function describeChange(
-  transport: SshTransport,
-  lockKey: string,
-  cwd: string,
-  changeId: string,
-  message: string,
-  options: RunJjOptions = {},
-): Promise<void> {
-  await withRepoLock(lockKey, transport, cwd, async () => {
-    await runJj(transport, cwd, ["describe", changeId, "-m", message], options);
-  });
-}
-
-/** Whether any change in the repository is divergent (one change id, several commits). */
-export async function hasDivergentChanges(
-  transport: SshTransport,
-  cwd: string,
-  options: RunJjOptions = {},
-): Promise<boolean> {
-  const stdout = await runJj(
-    transport,
-    cwd,
-    ["log", "--no-graph", "-r", "divergent()", "-T", 'change_id ++ "\\n"'],
-    options,
-  );
-  return stdout.trim() !== "";
-}
-
-/** The parents of a megamerge, as change ids. */
-export async function megamergeParents(
-  transport: SshTransport,
-  cwd: string,
-  megamergeChangeId: string,
-  options: RunJjOptions = {},
-): Promise<string[]> {
-  return parentChangeIds(transport, cwd, megamergeChangeId, options);
 }

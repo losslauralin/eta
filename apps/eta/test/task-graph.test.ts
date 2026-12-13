@@ -524,25 +524,34 @@ describe("the migration", () => {
 
 describe("the base of a task that builds on one other", () => {
   it(
-    "starts from that task's branch while it is open, and from HEAD once it is done",
+    "starts from that task's change while it is open, and keeps it after it is done",
     async () => {
-      const git = (cwd: string, ...args: string[]) =>
-        execFileSync(
-          "git",
-          ["-c", "user.email=t@example.com", "-c", "user.name=t", ...args],
-          { cwd, encoding: "utf8" },
-        ).trim();
+      const jj = (cwd: string, ...args: string[]) =>
+        execFileSync("jj", ["--no-pager", "--color=never", ...args], {
+          cwd,
+          encoding: "utf8",
+          stdio: ["ignore", "pipe", "ignore"],
+        }).trim();
       const dir = await tempDir("eta-repo-");
-      git(dir, "init", "-q", "-b", "main");
-      git(dir, "commit", "-q", "--allow-empty", "-m", "init");
+      jj(dir, "git", "init", "--colocate", ".");
+      jj(dir, "config", "set", "--repo", "user.name", "t");
+      jj(dir, "config", "set", "--repo", "user.email", "t@example.com");
+      jj(dir, "commit", "-m", "init");
 
-      const { models } = scriptedModels((request) =>
-        !isRun(request)
-          ? say("ok")
-          : request.lastRole === "toolResult"
-            ? say("finished")
-            : call("finish_task", { summary: "ok" }),
-      );
+      // The executor of A does the work in its own workspace and seals it, as the brief says.
+      const { models } = scriptedModels(async (request) => {
+        if (!isRun(request)) return say("ok");
+        if (request.lastRole === "toolResult") return say("finished");
+        const brief = request.transcript[0] ?? "";
+        const number = /You are the executor of task #(\d+)/.exec(brief)?.[1];
+        const where = /You work in (\S+), an isolated jj workspace/.exec(brief);
+        if (number === "1" && where !== null) {
+          const path = where[1]!.replace(/,$/, "");
+          writeFileSync(join(path, "from-a.txt"), "a");
+          jj(path, "commit", "-m", "a's work");
+        }
+        return call("finish_task", { summary: "ok" });
+      });
       const w = await world({ models });
       const ada = await w.agent("Ada");
       const project = await w.project({ path: dir });
@@ -561,11 +570,8 @@ describe("the base of a task that builds on one other", () => {
         );
       const a = make("A");
       await until(() => reviewed(w, a.id));
-      const path = taskOf(w, a.id).workspace.path!;
-      writeFileSync(join(path, "from-a.txt"), "a");
-      git(path, "add", ".");
-      git(path, "commit", "-q", "-m", "a's work");
 
+      // A is open, so B starts from the change A produced: its file is there.
       const b = make("B", [{ task: a.id }]);
       expect(taskOf(w, b.id).workspace.base).toBe("feat/a");
       await until(() => reviewed(w, b.id));
@@ -573,14 +579,95 @@ describe("the base of a task that builds on one other", () => {
         existsSync(join(taskOf(w, b.id).workspace.path!, "from-a.txt")),
       ).toBe(true);
 
-      // Done, and its branch merged away: the next one starts from the checkout's HEAD.
+      // Done does not throw the code away: a dependency whose change still exists stays a parent,
+      // and the default base is added alongside it (here it is that change's ancestor, so the two
+      // dedupe into the change). C still starts from what A produced.
       await w.client.call("tasks", "update", { taskId: a.id, status: "done" });
       const c = make("C", [{ task: a.id }]);
-      expect(taskOf(w, c.id).workspace.base).toBeNull();
       await until(() => reviewed(w, c.id));
       expect(
         existsSync(join(taskOf(w, c.id).workspace.path!, "from-a.txt")),
-      ).toBe(false);
+      ).toBe(true);
+    },
+    process.platform === "win32" ? 60_000 : undefined,
+  );
+});
+
+/* --------------------------------------------------- built on several changes at once */
+
+describe("a task built on several changes", () => {
+  it(
+    "starts from both of them, and tells its first run which paths the merge conflicted at",
+    async () => {
+      const jj = (cwd: string, ...args: string[]) =>
+        execFileSync("jj", ["--no-pager", "--color=never", ...args], {
+          cwd,
+          encoding: "utf8",
+          stdio: ["ignore", "pipe", "ignore"],
+        }).trim();
+      const dir = await tempDir("eta-repo-");
+      jj(dir, "git", "init", "--colocate", ".");
+      jj(dir, "config", "set", "--repo", "user.name", "t");
+      jj(dir, "config", "set", "--repo", "user.email", "t@example.com");
+      jj(dir, "commit", "-m", "init");
+
+      // Two independent tasks each write the same path, from the same base: their changes
+      // cannot be merged without a conflict.
+      const briefs: string[] = [];
+      const { models } = scriptedModels(async (request) => {
+        if (!isRun(request)) return say("ok");
+        if (request.lastRole === "toolResult") return say("finished");
+        const brief = request.transcript[0] ?? "";
+        const number = /You are the executor of task #(\d+)/.exec(brief)?.[1];
+        const where = /You work in (\S+), an isolated jj workspace/.exec(brief);
+        if (number === "3") briefs.push(brief);
+        if ((number === "1" || number === "2") && where !== null) {
+          const path = where[1]!.replace(/,$/, "");
+          writeFileSync(
+            join(path, "f.txt"),
+            number === "1" ? "one\n" : "two\n",
+          );
+          jj(path, "commit", "-m", `work ${number}`);
+        }
+        // The merge of A and B is conflicted in @; resolve it before delivering, as the brief says.
+        if (number === "3" && where !== null) {
+          const path = where[1]!.replace(/,$/, "");
+          writeFileSync(join(path, "f.txt"), "one\ntwo\n");
+          jj(path, "commit", "-m", "resolved merge");
+        }
+        return call("finish_task", { summary: "ok" });
+      });
+      const w = await world({ models });
+      const ada = await w.agent("Ada");
+      const project = await w.project({ path: dir });
+      const group = await w.group(project.id, [ada.id], "plan");
+      const make = (title: string, dependsOn?: { task: string }[]) =>
+        w.host.product.board.create(
+          {
+            title,
+            description: title,
+            status: "todo",
+            conversationId: group.id,
+            workspace: "worktree",
+            dependsOn,
+          },
+          { kind: "agent", agentId: ada.id },
+        );
+      const a = make("A");
+      await until(() => reviewed(w, a.id));
+      const b = make("B");
+      await until(() => reviewed(w, b.id));
+      const c = make("C", [{ task: a.id }, { task: b.id }]);
+      await until(() => reviewed(w, c.id));
+
+      // Its workspace is the merge of the two, and the first run is told what to resolve first.
+      const brief = briefs[0] ?? "";
+      expect(brief).toContain("## The workspace starts with conflicts");
+      expect(brief).toContain("`f.txt`");
+      expect(brief).toContain("jj resolve --list");
+      expect(existsSync(join(taskOf(w, c.id).workspace.path!, "f.txt"))).toBe(
+        true,
+      );
     },
     process.platform === "win32" ? 60_000 : undefined,
   );

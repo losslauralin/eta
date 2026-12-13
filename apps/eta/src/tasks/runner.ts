@@ -96,14 +96,17 @@ import type { WatchEnding, WatchSchedulerProbe } from "../watches/scheduler";
 import type { WatchRecord, WatchStore } from "../watches/store";
 import type { WatchDryRun } from "../watches/tree";
 import type { TaskBoard, TaskRuns, TaskRunState } from "./board";
+import type { JjDownstreamWorkspace, JjTaskDependency } from "./jj/lifecycle";
+import type { JjPromptState } from "./jj/prompts";
+import type { JjProjectConfig, JjStore } from "./jj/store";
 import type { RunRecord, TaskRunStore } from "./runs";
 import type { TaskRecord, TaskStore } from "./store";
 import type { TaskUsageStore } from "./usage";
 import type { Undelivered } from "./workspace";
 import { homedir } from "node:os";
+import { join } from "node:path";
 import { isExternalRuntime } from "@eta/client-contracts";
 import { LinkError } from "@eta/daemon";
-import { shellQuote } from "@eta/ssh";
 import { externalAgentProjectError } from "../agents/bounds";
 import { explainRunError } from "../agents/model";
 import {
@@ -111,6 +114,28 @@ import {
   buildTaskProgressLog,
 } from "../captain/budget-checkpoint";
 import { mentionKey, sessionKeyOf, taskKey } from "../session-owner";
+import {
+  GROUP_WAKE_BUDGET,
+  groupMembersNamed,
+  groupWakesSpent,
+  linkedGroup,
+  taskGroupWakeScope,
+} from "./group-wake";
+import {
+  JjSettlementRefused,
+  jjHead,
+  settleJjTaskOnReview,
+} from "./jj/lifecycle";
+import { JjWorkspaceError } from "./jj/primitives";
+import {
+  jjConflicts,
+  jjDelivering,
+  jjUndeliveredNote,
+  jjUpstreamNotice,
+  jjWorkingIn,
+} from "./jj/prompts";
+import { workable } from "./status";
+import { executorOf, workingAgentOf } from "./store";
 import {
   checkEventWatch,
   EVENT_WAITING,
@@ -134,17 +159,8 @@ import {
   validateTimerWatch,
 } from "../watches/timer";
 import { dryRunWatch, WATCH_MAX_TIMEOUT_MS } from "../watches/tree";
-import { resolveTaskBranch, shortTaskId } from "./branch";
-import {
-  GROUP_WAKE_BUDGET,
-  groupMembersNamed,
-  groupWakesSpent,
-  linkedGroup,
-  taskGroupWakeScope,
-} from "./group-wake";
-import { workable } from "./status";
-import { executorOf, workingAgentOf } from "./store";
-import { prepareWorktree, removeWorktree, undelivered } from "./workspace";
+import { resolveTaskBranch } from "./branch";
+import { prepareWorktree, removeWorktree } from "./workspace";
 
 /**
  * What a run says when the agent that is to execute the task is not in the registry. It names the
@@ -267,6 +283,12 @@ export interface TaskRunnerDeps {
   attachments?: Pick<AttachmentStore, "carried"> | undefined;
   /** A way to run a script on a machine: this process's shell, or the daemon over the link. */
   transport: (machine: MachineRecord) => SshTransport;
+  /**
+   * The `jj` state of projects and tasks (`tasks/jj/store.ts`). Absent, no task workspace is made
+   * or settled through `jj` (`taskWorkspaceFor` refuses a `worktree` task in a project with no
+   * repository, and a task that has one still runs in it, it is just not remembered).
+   */
+  jjStore?: JjStore | undefined;
   dataDir: string;
   /** The features that act around a run (memory, akhook), as they do around a reply. */
   hooks: RunHooks | undefined;
@@ -647,6 +669,19 @@ interface Live {
   said: string;
 }
 
+/**
+ * A `finish_task` that passed every refusal, with the run, its task and the words already worked
+ * out: what `submit` writes and `report` writes once the workspace is settled.
+ */
+interface CheckedSubmission {
+  run: RunRecord;
+  live: Live;
+  task: TaskRecord;
+  executor: TaskActor;
+  summary: string;
+  notify: string[];
+}
+
 interface Ended {
   status: "completed" | "failed" | "interrupted";
   error?: string | undefined;
@@ -742,73 +777,52 @@ export function failureFromThrown(error: unknown): RunFailureView | undefined {
 /**
  * Where a run works, in the words it is told. A run on another machine than the project's has no
  * project directory there: it is told where it starts and nothing it cannot know (its system prompt
- * says whose machine the context is).
+ * says whose machine the context is). The words are the `jj` kernel's (`./jj/prompts.ts`).
  */
 const workingIn = (
   cwd: string,
   branch: string | null,
   elsewhere: boolean,
-): string =>
-  elsewhere
-    ? `You start in ${cwd}.`
-    : branch === null
-      ? `You work in the project's directory, ${cwd}, itself: your changes are made in place.`
-      : `You work in ${cwd}, a git worktree of the project on the branch ${branch}. Commit your work there; the worktree stays after you finish, for the user to review.`;
+  state?: JjPromptState | undefined,
+): string => jjWorkingIn(cwd, branch, elsewhere, state);
 
 /**
- * Where the executor puts its result before it reports the task done, by the kind of work and,
- * for code, by where it works: a worktree's branch goes up as a pull request, the user's own
- * checkout keeps its changes. The platform block's artifact paragraph says how an artifact and
- * its reply share the report; this says that the result has to be out of the session at all.
+ * What the delivery block says besides the change itself: eta's own rule for everything that is
+ * not code (an artifact, a short answer, the summary's link). The `jj` kernel's words are about the
+ * change; these are the platform's, and they hold in every workspace.
+ */
+const ARTIFACT_DELIVERY = [
+  "- Anything else (research, an investigation, a design, a document, a review): publish it as an artifact on the task with publish_artifact. Files the user needs go into the artifact, or to the user with send_file when you have it. What you wrote only to build the artifact is not part of the work: do not commit it, and remove it once it is published.",
+  "- A short answer or a decision: the summary itself is the delivery.",
+  "- The summary names the change id or the artifact it delivered, says what to check, and states inline any decision the user has to make. finish_task with blocked needs none of this: say what you need from the user.",
+].join("\n");
+
+/**
+ * How the executor puts its result where the user can see it, by whether the change is sealed
+ * yet: `jj commit` on a first delivery, `jj squash` on a rework (`./jj/prompts.ts`).
  */
 const delivering = (
   branch: string | null,
   elsewhere: boolean,
   again: boolean,
-): string => {
-  const code = elsewhere
-    ? "- Code: in a git repository with a GitHub remote, commit on a branch of its own, push it and open a pull request, and put its URL in the summary. Do not merge unless the task says to. Without a GitHub remote, or when the push fails, push what you can and say exactly where the commits are."
-    : branch !== null
-      ? `- Code: commit it on ${branch}, push the branch and open a pull request, and put its URL in the summary.${again ? " A pull request already open for it follows the branch: push again, and say so in the summary." : ""} Do not merge unless the task says to. Without a GitHub remote, or when the push fails, push what you can and say exactly where the commits are.`
-      : "- Code: this is the user's own checkout. Commit, or leave the changes uncommitted, as the task says, and list the changed files and any commits in the summary. Do not push or open a pull request unless the task asks.";
-  return [
-    "## Delivering the result",
-    "",
-    "Before finish_task with in_review, put the work where the user can see it without opening this session or its files. Uncommitted changes, a branch only on this machine and files only in your workspace are not delivered.",
-    code,
-    "- Anything else (research, an investigation, a design, a document, a review): publish it as an artifact on the task with publish_artifact. Files the user needs go into the artifact, or to the user with send_file when you have it. What you wrote only to build the artifact is not part of the work: do not commit it, and remove it once it is published.",
-    "- A short answer or a decision: the summary itself is the delivery.",
-    "- The summary links the delivery (the pull request or the artifact), says what to check, and states inline any decision the user has to make.",
-    "- finish_task with blocked needs none of this: say what you need from the user.",
-  ].join("\n");
-};
+  state?: JjPromptState | undefined,
+  projectConfig?: JjProjectConfig | undefined,
+): string =>
+  elsewhere
+    ? // A run with no project directory on its machine delivers an artifact and nothing else, and
+      // the kernel's block already says so.
+      jjDelivering(branch, elsewhere, again, state, projectConfig)
+    : `${jjDelivering(branch, elsewhere, again, state, projectConfig)}\n${ARTIFACT_DELIVERY}`;
 
 /**
- * What `finish_task` adds to its result when the worktree still holds work the user cannot see.
+ * What `finish_task` adds to its result when the workspace still holds work the user cannot see.
  * The task is already in review by then; this says what to fix before the turn ends.
  */
 export function undeliveredNote(
   found: Undelivered,
   path: string,
 ): string | undefined {
-  const branch = found.branch ?? "the detached HEAD";
-  const lines: string[] = [];
-  if (found.changes > 0)
-    lines.push(
-      `- ${path} has ${found.changes === 1 ? "1 uncommitted change" : `${found.changes} uncommitted changes`} (${found.changed.join(", ")}${found.changes > found.changed.length ? ", …" : ""}): commit what belongs to the result, and remove what only went into a published artifact.`,
-    );
-  if (found.unpushed > 0)
-    lines.push(
-      found.hasRemote
-        ? `- ${branch} has ${found.unpushed === 1 ? "1 commit" : `${found.unpushed} commits`} that no remote has: push it, and open the pull request if there is none.`
-        : `- The repository has no remote, so ${found.unpushed === 1 ? "the commit" : `the ${found.unpushed} commits`} on ${branch} ${found.unpushed === 1 ? "is" : "are"} only on this machine: say exactly where they are.`,
-    );
-  if (lines.length === 0) return undefined;
-  return [
-    "Not delivered yet: the user cannot see this without opening your worktree.",
-    ...lines,
-    "Do it before you end this turn, then post the link (or where the work is) with comment_task.",
-  ].join("\n");
+  return jjUndeliveredNote(found, path);
 }
 
 /** Shared verification & reporting invariants for executor initial and carry-on prompts. */
@@ -1200,6 +1214,9 @@ export class TaskRunner implements TaskRuns {
     removeWorktree(this.#deps.transport(machine), {
       projectPath: project.path,
       path: task.worktreePath,
+      machineId: machine.id,
+      taskId: task.id,
+      jjStore: this.#deps.jjStore,
     }).catch((error: unknown) => {
       console.warn(
         `[eta] could not remove a task's worktree: ${messageOf(error)}`,
@@ -1817,20 +1834,14 @@ export class TaskRunner implements TaskRuns {
     );
   }
 
-  /** The commit a workspace is at, or null when it is not a repository or cannot be asked. */
+  /** The change a workspace is at, or null when it is not a `jj` workspace or cannot be asked. */
   async #head(
     machine: MachineRecord,
     cwd: string | null,
   ): Promise<string | null> {
     if (cwd === null) return null;
     try {
-      const result = await this.#deps
-        .transport(machine)
-        .run(`git -C ${shellQuote(cwd)} rev-parse HEAD 2>/dev/null`, {
-          timeoutMs: 15_000,
-        });
-      const sha = result.stdout.trim();
-      return result.code === 0 && /^[0-9a-f]{7,64}$/.test(sha) ? sha : null;
+      return await jjHead(this.#deps.transport(machine), cwd);
     } catch {
       return null;
     }
@@ -2071,9 +2082,47 @@ export class TaskRunner implements TaskRuns {
   /**
    * The executor says it is done (or stuck). The summary becomes a comment, the task moves to
    * review, and the same words are posted in the conversation the task came from, as the agent.
-   * Returns what to tell the model, or throws what it should hear as an error.
+   * Returns what to tell the model, or throws what it should hear as an error. `report` is what the
+   * tool calls: it settles the workspace before the task moves.
    */
   submit(runId: string, submission: Submission): string {
+    return this.#submitChecked(
+      this.#checkSubmission(runId, submission),
+      submission,
+    );
+  }
+
+  /**
+   * `finish_task` as the tool runs it: the workspace is settled first, so the change the task
+   * produced is on record before the task moves — the move to review is what starts the tasks
+   * waiting for it, and a task's workspace is cut from the change its dependency reported.
+   *
+   * Everything `submit` refuses is refused before the workspace is touched, so a `finish_task`
+   * with no summary or a name that is not the group's still writes nothing at all. A workspace
+   * that cannot be delivered as it stands (stale, divergent, conflicted, unsealed work in `@`,
+   * `.eta/` mixed into a sealed change, or a rework that moved the head to a new change id)
+   * refuses the whole report with the instructions to fix it: no comment, no status change, no
+   * record write and no downstream wake happen. A `blocked` report settles nothing and passes.
+   */
+  async report(runId: string, submission: Submission): Promise<string> {
+    // Everything `submit` refuses, refused before the workspace is touched: a call that is going
+    // to be turned away settles nothing.
+    this.#checkSubmission(runId, submission);
+    // Only a report of finished work settles: a `blocked` run leaves its workspace alone.
+    const note =
+      submission.status === "in_review"
+        ? await this.undelivered(runId)
+        : undefined;
+    // Checked again, because settling is a wait: what was true before it may not be now.
+    const said = this.#submitChecked(
+      this.#checkSubmission(runId, submission),
+      submission,
+    );
+    return note === undefined ? said : `${said}\n\n${note}`;
+  }
+
+  /** Everything that can refuse a `finish_task`, before anything is written. */
+  #checkSubmission(runId: string, submission: Submission): CheckedSubmission {
     const run = this.#deps.runs.get(runId);
     const live = this.#live.get(runId);
     if (run === undefined || live === undefined || run.status === "queued")
@@ -2081,9 +2130,6 @@ export class TaskRunner implements TaskRuns {
     if (live.reported)
       throw new Error("this run has already finished the task");
     const task = this.#task(run.taskId);
-    // Reporting is the end of waiting: what the run parked on is not waited for any more.
-    if (live.watch !== undefined)
-      this.#cancelWatch(task.id, "The task was reported.");
     const executor: TaskActor = {
       kind: "agent",
       agentId: this.#executorOf(task),
@@ -2092,6 +2138,17 @@ export class TaskRunner implements TaskRuns {
     if (summary === "") throw new Error("finish_task needs a summary");
     // Checked before anything is written: a name that is not the group's refuses the whole call.
     const notify = this.#notifyOf(task, submission.notify ?? []);
+    return { run, live, task, executor, summary, notify };
+  }
+
+  /** A checked `finish_task` said and written: the comment, the status, and the words posted. */
+  #submitChecked(
+    { run, live, task, executor, summary, notify }: CheckedSubmission,
+    submission: Submission,
+  ): string {
+    // Reporting is the end of waiting: what the run parked on is not waited for any more.
+    if (live.watch !== undefined)
+      this.#cancelWatch(task.id, "The task was reported.");
     // The comment is the executor's own words: the run that wrote it does not read it back.
     this.#deps.board.comment(task.id, summary, executor, { deliver: false });
     // A task the executor split into subtasks takes its status from them, not from this run.
@@ -2194,10 +2251,16 @@ export class TaskRunner implements TaskRuns {
   }
 
   /**
-   * What the executor of a task in a worktree has not delivered yet when it reports the task done:
-   * uncommitted changes, or commits no remote has. Only a note for `finish_task` to add to what it
-   * says (it never refuses), so a task in local mode, a run on another machine than the
-   * project's, a worktree that is not a git one, and any failure to ask all give nothing.
+   * Settles the `jj` workspace of a task whose executor reports it done, and says what of it the user
+   * cannot see yet: unsealed work in `@`, or changes no remote has when the project requires a push.
+   *
+   * This is also the write of the task's head (`eta_jj_task.head_change_id`), which is what a task
+   * waiting for this one is cut from, so `report` runs it before the status moves. A workspace
+   * that cannot be delivered as it stands throws (`JjWorkspaceError` or `JjSettlementRefused`),
+   * which refuses the report before anything is written; only what is still soft (changes no
+   * remote has) comes back as a note for `finish_task` to add to what it says. A task in local
+   * mode, a run on another machine than the project's, a task no `jj` workspace is recorded for,
+   * and a failure to ask all give nothing.
    */
   async undelivered(runId: string): Promise<string | undefined> {
     try {
@@ -2215,15 +2278,147 @@ export class TaskRunner implements TaskRuns {
         return undefined;
       const machine = this.#deps.machines.get(project.machineId);
       if (machine === undefined) return undefined;
-      const found = await undelivered(
-        this.#deps.transport(machine),
-        task.worktreePath,
+      const jjStore = this.#deps.jjStore;
+      if (jjStore === undefined || jjStore.getTask(task.id) === undefined)
+        return undefined;
+      const settled = await settleJjTaskOnReview({
+        transport: this.#deps.transport(machine),
+        jjStore,
+        taskId: task.id,
+        downstream: this.#jjDownstreamOf(task.id),
+        projectConfig: jjStore.getProjectConfig(project.id, project.path),
+        notifyDownstream: (news) => {
+          // Not a wake: it lands on the other task's timeline, which is what tells a running
+          // executor, or a reviewer, what moved under the work while it was there.
+          this.#deps.board.comment(
+            news.taskId,
+            news.note,
+            { kind: "system", agentId: null },
+            { wake: false },
+          );
+        },
+      });
+      const leftStale =
+        settled.stale.length === 0
+          ? undefined
+          : `Related work left alone: ${settled.stale
+              .map(
+                (news) =>
+                  `#${news.taskNumber ?? news.taskId} is running on a change this task moved`,
+              )
+              .join(
+                ", ",
+              )}. It was told without being woken; do not repair its workspace from here.`;
+      return (
+        [settled.note, leftStale]
+          .filter((part): part is string => part !== undefined)
+          .join("\n\n") || undefined
       );
-      if (found === null) return undefined;
-      return undeliveredNote(found, task.worktreePath);
-    } catch {
+    } catch (error) {
+      // A workspace that cannot be delivered as it stands is refused, with the instructions that
+      // let the executor fix it: the report throws this before any comment, status change,
+      // record write or downstream wake. Anything else that stopped the check from running gives
+      // nothing, so a soft note never fails a report on its own.
+      if (
+        error instanceof JjWorkspaceError ||
+        error instanceof JjSettlementRefused
+      )
+        throw error;
       return undefined;
     }
+  }
+
+  /**
+   * The tasks that wait for this one, as far as their workspaces go: the ones with a `jj` workspace
+   * still open, which are the ones that go stale when this task's change moves.
+   */
+  #jjDownstreamOf(taskId: string): JjDownstreamWorkspace[] {
+    const jjStore = this.#deps.jjStore;
+    if (jjStore === undefined) return [];
+    return this.#deps.board
+      .graph()
+      .dependentsOf(taskId)
+      .flatMap((edge) => {
+        const state = jjStore.getTask(edge.taskId);
+        const task = this.#deps.tasks.get(edge.taskId);
+        if (state === undefined || task === undefined) return [];
+        if (task.status === "done" || task.status === "cancelled") return [];
+        return [
+          {
+            taskId: state.taskId,
+            taskNumber: state.taskNumber,
+            workspacePath: state.workspacePath,
+            status: task.status,
+          },
+        ];
+      });
+  }
+
+  /**
+   * The tasks whose workspaces are built on this one's change, for the warning a rework of it is
+   * given: they are the ones a rewrite would leave stale.
+   */
+  #jjDependentsOf(taskId: string): { number: number; status: string }[] {
+    return this.#deps.board
+      .graph()
+      .dependentsOf(taskId)
+      .flatMap((edge) => {
+        const task = this.#deps.tasks.get(edge.taskId);
+        // Only a task that has a workspace of its own sits on this one's change.
+        if (
+          task === undefined ||
+          (task.status !== "in_progress" &&
+            task.status !== "in_review" &&
+            task.status !== "blocked")
+        )
+          return [];
+        return [{ number: task.number, status: task.status }];
+      });
+  }
+
+  /** The task's dependencies in its own project, as the parents of its workspace. */
+  #jjDependenciesOf(task: TaskRecord): JjTaskDependency[] {
+    const graph = this.#deps.board.graph();
+    return graph.dependenciesOf(task.id).flatMap((edge) => {
+      const dependency = this.#deps.tasks.get(edge.dependsOnId);
+      if (dependency === undefined || dependency.projectId !== task.projectId)
+        return [];
+      // A task with subtasks has no change of its own: the work is its subtasks'.
+      if (graph.hasChildren(dependency.id)) return [];
+      return [
+        {
+          taskId: dependency.id,
+          number: dependency.number,
+          status: dependency.status,
+        },
+      ];
+    });
+  }
+
+  /**
+   * The task's `jj` workspace, in the words a prompt may use, or undefined when none is recorded
+   * (a task in local mode, a task of a plain directory, a task made before `jj` was wired in).
+   */
+  #jjStateOf(taskId: string): JjPromptState | undefined {
+    const state = this.#deps.jjStore?.getTask(taskId);
+    if (state === undefined) return undefined;
+    return {
+      workspaceName: state.workspaceName,
+      workspacePath: state.workspacePath,
+      baseChangeIds: state.baseChangeIds,
+      headChangeId: state.headChangeId,
+    };
+  }
+
+  /** The `jj` config of the task's project, or undefined when the task has no project. */
+  #jjConfigOf(task: TaskRecord): JjProjectConfig | undefined {
+    const project =
+      task.projectId === null
+        ? undefined
+        : this.#deps.projects.get(task.projectId);
+    if (project === undefined || this.#deps.jjStore === undefined)
+      return undefined;
+    return this.#deps.jjStore.getProjectConfig(project.id, project.path);
   }
 
   /**
@@ -3063,24 +3258,48 @@ export class TaskRunner implements TaskRuns {
       ? (machine.home ?? (machine.kind === "primary" ? homedir() : "/"))
       : project.path;
     let branch: string | null = null;
+    let conflictFiles: readonly string[] = [];
     if (task.workspaceMode === "worktree" && !elsewhere) {
-      // The base is worked out now: one the task depends on may be done, and its branch gone.
-      const { base, why } = board.baseFor(task);
+      // The base is worked out now: the dependencies' changes, or the one the task named.
+      const { why } = board.baseFor(task);
       const candidateBranch =
         task.worktreeBranch?.trim() ||
-        resolveTaskBranch({ title: task.title, taskId: task.id, base });
+        resolveTaskBranch({
+          title: task.title,
+          taskId: task.id,
+          base: task.baseBranch,
+        });
+      // A `jj` workspace lives in the machine's own eta data: the primary knows its data
+      // directory, a daemon's is `~/.eta` in the account it runs as.
+      const root =
+        machine.kind === "primary"
+          ? this.#deps.dataDir
+          : machine.home === null
+            ? null
+            : join(machine.home, ".eta");
+      if (root === null)
+        throw new Error(
+          `${machine.name} has no known home directory, so the task's workspace cannot be placed on it`,
+        );
+      // A run that starts over (a rerun) cuts its workspace from the latest parents and drops the
+      // work the last attempt left; a first run makes it. One woken by a comment keeps it as it is.
+      const rerun =
+        run.agentId === null &&
+        run.continuesRunId === null &&
+        runs.lastSessionOf(task.id) !== undefined;
       const made = await prepareWorktree(this.#deps.transport(machine), {
         projectPath: project.path,
         projectId: project.id,
         number: task.number,
         branch: candidateBranch,
-        reattach: task.worktreePath !== null,
-        shortId: shortTaskId(task.id),
-        base,
-        root:
-          machine.kind === "primary"
-            ? shellQuote(this.#deps.dataDir)
-            : '"$HOME/.eta"',
+        base: task.baseBranch,
+        dependencies: this.#jjDependenciesOf(task),
+        isRerun: rerun,
+        machineId: machine.id,
+        root,
+        taskId: task.id,
+        title: task.title,
+        jjStore: this.#deps.jjStore,
       }).catch((error: unknown) => {
         if (why === undefined) throw error;
         throw new Error(
@@ -3089,6 +3308,7 @@ export class TaskRunner implements TaskRuns {
       });
       cwd = made.cwd;
       branch = made.branch;
+      conflictFiles = made.conflictFiles;
       if (
         task.worktreePath !== made.path ||
         task.worktreeBranch !== made.branch
@@ -3166,8 +3386,14 @@ export class TaskRunner implements TaskRuns {
           carriesOn,
         )
       : carriesOn === true
-        ? this.#carryOnOf(task, cwd, branch, words.length > 0, elsewhere)
-        : this.#promptOf(task, cwd, branch, elsewhere);
+        ? this.#carryOnOf(task, cwd, branch, words.length > 0, elsewhere, {
+            conflicts: conflictFiles,
+            dependents: this.#jjDependentsOf(task.id),
+          })
+        : this.#promptOf(task, cwd, branch, elsewhere, {
+            conflicts: conflictFiles,
+            dependents: this.#jjDependentsOf(task.id),
+          });
     const conversationId = task.originConversationId ?? key;
     const info: RunInfo = {
       conversationId,
@@ -3379,6 +3605,10 @@ export class TaskRunner implements TaskRuns {
     cwd: string,
     branch: string | null,
     elsewhere: boolean,
+    extras: {
+      conflicts: readonly string[];
+      dependents: readonly { number: number; status: string }[];
+    },
   ): string {
     const conversation =
       task.originConversationId === null
@@ -3390,9 +3620,17 @@ export class TaskRunner implements TaskRuns {
       conversation === undefined
         ? undefined
         : `It came from the conversation "${conversation.name}" (id ${conversation.id}); your result is posted there.`,
-      `## Where you work\n\n${workingIn(cwd, branch, elsewhere)}`,
+      `## Where you work\n\n${workingIn(cwd, branch, elsewhere, this.#jjStateOf(task.id))}`,
+      extras.conflicts.length === 0 ? undefined : jjConflicts(extras.conflicts),
+      jjUpstreamNotice(extras.dependents),
       REVIEW_EVIDENCE,
-      delivering(branch, elsewhere, false),
+      delivering(
+        branch,
+        elsewhere,
+        false,
+        this.#jjStateOf(task.id),
+        this.#jjConfigOf(task),
+      ),
       `## Reporting\n\n- Execution details and artifacts stay on the task; the linked group is for decisions and acceptance. Do not write a bare @Name in task comments expecting to reach the group: task comments only wake an agent in the task's own thread (without the group's history). Use \`ask_group\` to ask members in the linked group mid-task (and \`wait_external\` with \`condition: { kind: "reply" }\` if you want to wait for their reply).\n- comment_task posts a progress note or a question on the task. Your own comment wakes nobody; @mention another agent (@Name) to ask it something in the task's thread, and its answer comes back to you here.\n- When the work is done and delivered, or you cannot go on without the user, call finish_task with a summary: what you did, where the result is, and what the user should check. It moves the task to review and posts the summary in the conversation. A run that stops without calling it is reminded once, then fails.\n${REPORTING_INVARIANTS}\n- The user may comment on the task while you work; their comments reach you as messages, and a comment left once this run has ended wakes another one, in this session. Other agents mentioned on the task answer in its thread; their answers reach you while you work, or wake you again when they ask for more.\n- get_task shows the whole task with its timeline.`,
     ]
       .filter((part) => part !== undefined)
@@ -3412,6 +3650,10 @@ export class TaskRunner implements TaskRuns {
     branch: string | null,
     hasWords: boolean,
     elsewhere: boolean,
+    extras: {
+      conflicts: readonly string[];
+      dependents: readonly { number: number; status: string }[];
+    },
   ): string {
     const standing: Record<string, string> = {
       in_review:
@@ -3427,9 +3669,17 @@ export class TaskRunner implements TaskRuns {
         standing[task.status] ??
         `It is [${task.status}] and being worked on: what follows is what people on the task want of it now.`
       }\n\nRead what is above before you read the project again, and do not redo what you already did. get_task shows the whole task with its timeline, including anything changed since you were first briefed.`,
-      `## Where you work\n\n${workingIn(cwd, branch, elsewhere)}`,
+      `## Where you work\n\n${workingIn(cwd, branch, elsewhere, this.#jjStateOf(task.id))}`,
+      extras.conflicts.length === 0 ? undefined : jjConflicts(extras.conflicts),
+      jjUpstreamNotice(extras.dependents),
       REVIEW_EVIDENCE,
-      delivering(branch, elsewhere, true),
+      delivering(
+        branch,
+        elsewhere,
+        true,
+        this.#jjStateOf(task.id),
+        this.#jjConfigOf(task),
+      ),
       `## Reporting\n\n- Execution details and artifacts stay on the task; the linked group is for decisions and acceptance. Do not write a bare @Name in task comments expecting to reach the group; use \`ask_group\` to reach members in the linked group.\n- comment_task posts a progress note or a question on the task. Your own comment wakes nobody; @mention another agent (@Name) to ask it something in the task's thread, and its answer comes back to you here.\n- When this round is done and delivered, or you cannot go on without the user, call finish_task with a summary: what you did, where the result is, and what the user should check. It moves the task to review and posts the summary in the conversation. A run that stops without calling it is reminded once, then fails.\n${REPORTING_INVARIANTS}`,
       hasWords
         ? "What was said on the task is below."

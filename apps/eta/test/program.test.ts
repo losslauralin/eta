@@ -16,7 +16,8 @@ describe("the command to paste", () => {
     () => {
       const program = hostProgram({
         main: AWKWARD,
-        execPath: "/bin/echo",
+        // A shell builtin/on-PATH echo: `/bin/echo` does not exist on every machine (NixOS).
+        execPath: "echo",
         platform: "darwin",
         home: "/home/me",
         ownHome: "/home/me",

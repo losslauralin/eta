@@ -10,6 +10,7 @@ import { ConversationStore } from "../src/conversations/store";
 import { applyMigrations, loadMigrations, openDatabase } from "../src/db";
 import { MachineStore } from "../src/machines/store";
 import { ProjectStore } from "../src/projects/store";
+import { JjStore } from "../src/tasks/jj/store";
 import { prepareWorktree, workspaceChooser } from "../src/tasks/workspace";
 
 const transport = new LocalTransport();
@@ -21,8 +22,20 @@ const sh = async (cmd: string) => {
   return result.stdout;
 };
 
-const noCommitsError = (path: string): string =>
-  `${path} has no commits yet, so a git worktree cannot be created; use local mode or make an initial commit first`;
+/** A `jj` repository (colocated), with no commit unless asked. */
+const initJjRepo = async (path: string, commit: boolean): Promise<void> => {
+  await mkdir(path, { recursive: true });
+  await sh(
+    `cd ${shellQuote(path)} && jj --no-pager git init --colocate . && jj --no-pager config set --repo user.name t && jj --no-pager config set --repo user.email t@t${commit ? " && jj --no-pager commit -m init" : ""}`,
+  );
+};
+
+const changeIdOf = async (cwd: string, revset: string): Promise<string> =>
+  (
+    await sh(
+      `cd ${shellQuote(cwd)} && jj --no-pager log --no-graph -r ${shellQuote(revset)} -T 'change_id ++ "\\n"'`,
+    )
+  ).trim();
 
 let dir: string;
 const open: ReturnType<typeof openDatabase>[] = [];
@@ -62,9 +75,12 @@ function seedChooser(
     name: "Plan",
     agentIds: [],
   });
+  const store = new JjStore(db);
   return {
     conversationId: conversation.id,
     project,
+    machine,
+    store,
     choose: workspaceChooser({
       conversations,
       projects,
@@ -76,93 +92,92 @@ function seedChooser(
 
 describe("workspaceChooser and prepareWorktree", () => {
   it(
-    "falls back to local mode with no side effects for an empty git repo and rejects explicit worktree requests",
+    "keeps worktree mode and makes a workspace for an empty jj repository (no commits yet)",
     async () => {
       const repoDir = join(dir, "empty-repo");
       const dataDir = join(dir, "data");
-      await mkdir(repoDir, { recursive: true });
-      await sh(`cd ${shellQuote(repoDir)} && git init -q`);
+      await initJjRepo(repoDir, false);
 
-      const { conversationId, project, choose } = seedChooser(repoDir);
+      const { conversationId, project, machine, store, choose } =
+        seedChooser(repoDir);
 
-      await expect(choose(conversationId, undefined)).resolves.toBe("local");
+      await expect(choose(conversationId, undefined)).resolves.toBe("worktree");
+      await expect(choose(conversationId, "worktree")).resolves.toBe(
+        "worktree",
+      );
       await expect(choose(conversationId, "local")).resolves.toBe("local");
-      await expect(choose(conversationId, "worktree")).rejects.toThrow(
-        noCommitsError(repoDir),
-      );
 
-      // Zero side effects: HEAD stays unborn, tree stays clean, no branches exist.
-      const headCheck = await transport.run(
-        `cd ${shellQuote(repoDir)} && git rev-parse --verify HEAD >/dev/null 2>&1`,
-      );
-      expect(headCheck.code).not.toBe(0);
+      const made = await prepareWorktree(transport, {
+        projectPath: repoDir,
+        projectId: project.id,
+        number: 1,
+        machineId: machine.id,
+        root: dataDir,
+        taskId: "t1",
+        title: "First",
+        branch: "feat/empty-repo",
+        jjStore: store,
+      });
+      expect(existsSync(made.path)).toBe(true);
+      expect(made.branch).toBe("feat/empty-repo");
+      expect(made.conflictFiles).toEqual([]);
+      // A workspace of the project, starting on `root()`: no commits are required.
       expect(
-        (
-          await sh(`cd ${shellQuote(repoDir)} && git status --porcelain`)
-        ).trim(),
-      ).toBe("");
+        await sh(`cd ${shellQuote(repoDir)} && jj --no-pager workspace list`),
+      ).toContain("eta-task-1");
       expect(
-        (
-          await sh(
-            `cd ${shellQuote(repoDir)} && git for-each-ref --format='%(refname)' refs/heads`,
-          )
-        ).trim(),
-      ).toBe("");
-
-      for (const base of [undefined, "", "main"] as const) {
-        await expect(
-          prepareWorktree(transport, {
-            projectPath: repoDir,
-            projectId: project.id,
-            number: 1,
-            branch: "feat/empty-repo",
-            root: shellQuote(dataDir),
-            ...(base === undefined ? {} : { base }),
-          }),
-        ).rejects.toThrow(noCommitsError(repoDir));
-      }
-      expect(existsSync(join(dataDir, "worktrees"))).toBe(false);
+        await sh(
+          `cd ${shellQuote(made.path)} && jj --no-pager log --no-graph -r @- -T 'change_id'`,
+        ),
+      ).toContain("zzzzzzzzzzzz");
+      // Route X: the semantic branch is only a suggested remote bookmark; no local bookmark.
+      expect(
+        await sh(`cd ${shellQuote(repoDir)} && jj --no-pager bookmark list`),
+      ).not.toContain("feat/empty-repo");
     },
     gitTimeout,
   );
 
   it(
-    "falls back to local mode and rejects explicit worktree requests for a non-git directory",
+    "falls back to local mode and rejects explicit worktree requests for a non-jj directory",
     async () => {
       const plainDir = join(dir, "plain");
       const dataDir = join(dir, "data");
       await mkdir(plainDir, { recursive: true });
 
-      const { conversationId, project, choose } = seedChooser(plainDir);
+      const { conversationId, project, machine, store, choose } =
+        seedChooser(plainDir);
 
       await expect(choose(conversationId, undefined)).resolves.toBe("local");
       await expect(choose(conversationId, "worktree")).rejects.toThrow(
-        /is not a git repository/,
+        /is not a jj repository/,
       );
       await expect(
         prepareWorktree(transport, {
           projectPath: plainDir,
           projectId: project.id,
           number: 2,
+          machineId: machine.id,
+          root: dataDir,
+          taskId: "t2",
+          title: "Plain",
           branch: "feat/plain",
-          root: shellQuote(dataDir),
+          jjStore: store,
         }),
-      ).rejects.toThrow(/is not a git repository/);
+      ).rejects.toThrow(/is not a jj repository/);
     },
     gitTimeout,
   );
 
   it(
-    "keeps worktree default and creation for a git repository with commits",
+    "keeps worktree default and creation for a jj repository with commits",
     async () => {
       const repoDir = join(dir, "repo");
       const dataDir = join(dir, "data");
-      await mkdir(repoDir, { recursive: true });
-      await sh(
-        `cd ${shellQuote(repoDir)} && git init -q -b main && git -c user.name=t -c user.email=t@t commit -q --allow-empty -m init`,
-      );
+      await initJjRepo(repoDir, true);
 
-      const { conversationId, project, choose } = seedChooser(repoDir);
+      const { conversationId, project, machine, store, choose } =
+        seedChooser(repoDir);
 
       await expect(choose(conversationId, undefined)).resolves.toBe("worktree");
       await expect(choose(conversationId, "worktree")).resolves.toBe(
@@ -174,29 +189,37 @@ describe("workspaceChooser and prepareWorktree", () => {
         projectPath: repoDir,
         projectId: project.id,
         number: 3,
+        machineId: machine.id,
+        root: dataDir,
+        taskId: "t3",
+        title: "Init repo",
         branch: "feat/init-repo",
-        root: shellQuote(dataDir),
+        jjStore: store,
       });
       expect(existsSync(made.path)).toBe(true);
       expect(made.branch).toBe("feat/init-repo");
       expect(
-        (
-          await sh(
-            `cd ${shellQuote(made.path)} && git rev-parse --abbrev-ref HEAD`,
-          )
-        ).trim(),
-      ).toBe("feat/init-repo");
+        await sh(`cd ${shellQuote(repoDir)} && jj --no-pager workspace list`),
+      ).toContain("eta-task-3");
+      // Route X: no local bookmark is created or moved for the semantic branch.
+      expect(
+        await sh(`cd ${shellQuote(repoDir)} && jj --no-pager bookmark list`),
+      ).not.toContain("feat/init-repo");
 
-      // A missing explicit base on a repo with commits reports git's invalid reference error, not no-commits.
+      // A missing explicit base is a jj revset error, not a no-commits error.
       let missingBaseMessage = "";
       try {
         await prepareWorktree(transport, {
           projectPath: repoDir,
           projectId: project.id,
           number: 4,
+          machineId: machine.id,
+          root: dataDir,
+          taskId: "t4",
+          title: "Missing base",
           branch: "feat/missing-base",
-          root: shellQuote(dataDir),
           base: "no-such-branch",
+          jjStore: store,
         });
       } catch (error) {
         missingBaseMessage =
@@ -204,20 +227,78 @@ describe("workspaceChooser and prepareWorktree", () => {
       }
       expect(missingBaseMessage).not.toBe("");
       expect(missingBaseMessage).not.toContain("has no commits yet");
-      expect(missingBaseMessage).toMatch(/invalid reference/i);
+      expect(missingBaseMessage).toMatch(/cannot be used/);
 
-      // A resolvable explicit base still works even when checkout HEAD is on an unborn orphan branch.
-      await sh(`cd ${shellQuote(repoDir)} && git checkout -q --orphan unborn`);
+      // A resolvable explicit base (a jj bookmark) still starts the workspace there.
+      await sh(
+        `cd ${shellQuote(repoDir)} && jj --no-pager bookmark create side-line -r @-`,
+      );
+      const side = await changeIdOf(repoDir, "side-line");
       const fromBase = await prepareWorktree(transport, {
         projectPath: repoDir,
         projectId: project.id,
         number: 5,
+        machineId: machine.id,
+        root: dataDir,
+        taskId: "t5",
+        title: "From base",
         branch: "feat/from-base",
-        root: shellQuote(dataDir),
-        base: "main",
+        base: "side-line",
+        jjStore: store,
       });
       expect(existsSync(fromBase.path)).toBe(true);
       expect(fromBase.branch).toBe("feat/from-base");
+      expect(await changeIdOf(fromBase.path, "@-")).toBe(side);
+    },
+    gitTimeout,
+  );
+
+  it(
+    "resolves a `#N` and a legacy `eta/task-N` base to the change the task produced",
+    async () => {
+      const repoDir = join(dir, "repo");
+      const dataDir = join(dir, "data");
+      await initJjRepo(repoDir, true);
+      await sh(`cd ${shellQuote(repoDir)} && jj --no-pager new -m "task work"`);
+      const produced = await changeIdOf(repoDir, "@");
+      const producedCommit = (
+        await sh(
+          `cd ${shellQuote(repoDir)} && jj --no-pager log --no-graph -r @ -T 'commit_id ++ "\\n"'`,
+        )
+      ).trim();
+
+      const { project, machine, store } = seedChooser(repoDir);
+      store.upsertTask({
+        taskId: "produced",
+        projectId: project.id,
+        machineId: machine.id,
+        taskNumber: 42,
+        workspaceName: "eta-task-42",
+        workspacePath: join(dataDir, "worktrees", project.id, "task-42"),
+        baseChangeIds: [],
+        baseCommitIds: [],
+        headChangeId: produced,
+        headCommitId: producedCommit,
+      });
+
+      for (const [number, base] of [
+        [1, "#42"],
+        [2, "eta/task-42"],
+      ] as const) {
+        const made = await prepareWorktree(transport, {
+          projectPath: repoDir,
+          projectId: project.id,
+          number,
+          machineId: machine.id,
+          root: dataDir,
+          taskId: `t${number}`,
+          title: `Base ${base}`,
+          base,
+          jjStore: store,
+        });
+        expect(existsSync(made.path)).toBe(true);
+        expect(await changeIdOf(made.path, "@-")).toBe(produced);
+      }
     },
     gitTimeout,
   );

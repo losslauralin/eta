@@ -2,9 +2,10 @@
  * The files of a project, for the composer's `@` completion.
  *
  * Computed on the project's own machine by one shell script, so a project on a daemon is listed
- * by the daemon's filesystem and the primary does the same through its own shell. In a git
- * checkout the list is what git knows (tracked and not ignored), which already leaves out
- * `node_modules` and build output; elsewhere it is a bounded `find`. Either way the result is
+ * by the daemon's filesystem and the primary does the same through its own shell. In a `jj`
+ * checkout the list is what `jj` knows (tracked and new files, with its ignore rules applied),
+ * which already leaves out `node_modules` and build output; elsewhere it is a bounded `find`.
+ * Either way the result is
  * filtered once more for the directories that never hold a file anyone means, ordered shallow
  * first (the files most likely meant), and capped, so a large tree cannot turn a menu into a hang.
  *
@@ -25,6 +26,7 @@ import { shellQuote } from "@eta/ssh";
 const SKIP_DIRECTORIES: ReadonlySet<string> = new Set([
   "node_modules",
   ".git",
+  ".jj",
   ".eta",
   "dist",
   "out",
@@ -52,12 +54,18 @@ const TIMEOUT_MS = 15_000;
 
 const prunes = [...SKIP_DIRECTORIES].map((name) => `-name ${shellQuote(name)}`);
 
+/**
+ * The repository's own list first: `jj` knows what is tracked and what is new in `@`, and what its
+ * ignore rules leave out. `jj file list` prints paths relative to where it is run (a file outside
+ * the directory is `../x`), so the ones above the project are dropped. A directory that is not a
+ * `jj` repository is listed with `find`, pruned and bounded.
+ */
 function script(path: string): string {
   return [
     `cd ${shellQuote(path)} || exit 2`,
     "{",
-    "if git rev-parse --is-inside-work-tree >/dev/null 2>&1; then",
-    "  git -c core.quotepath=false ls-files --cached --others --exclude-standard",
+    "if jj --no-pager --color=never root --ignore-working-copy >/dev/null 2>&1; then",
+    "  jj --no-pager --color=never file list | sed '/^\\.\\.\\//d'",
     "else",
     `  find . -maxdepth ${MAX_DEPTH} \\( ${prunes.join(" -o ")} \\) -prune -o -type f -print | sed 's|^\\./||'`,
     "fi",
@@ -274,7 +282,13 @@ export async function listProjectDirectory(
     if (tab !== 1) continue;
     const tag = line[0];
     const name = line.slice(2);
-    if (name === "" || name === "." || name === ".." || name === ".git")
+    if (
+      name === "" ||
+      name === "." ||
+      name === ".." ||
+      name === ".git" ||
+      name === ".jj"
+    )
       continue;
     if (tag !== "d" && tag !== "f") continue;
     const entryPath = relPath === "" ? name : `${relPath}/${name}`;

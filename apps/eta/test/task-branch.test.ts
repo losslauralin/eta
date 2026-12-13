@@ -1,11 +1,9 @@
 import type { BoardTaskDetail } from "@eta/client-contracts";
-import { Buffer } from "node:buffer";
 import { execFileSync } from "node:child_process";
-import { createHash } from "node:crypto";
-import { existsSync, mkdirSync, writeFileSync } from "node:fs";
+import { existsSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import process from "node:process";
-import { LocalTransport, shellQuote } from "@eta/ssh";
+import { LocalTransport } from "@eta/ssh";
 import { describe, expect, it } from "vitest";
 import {
   dedupeBranchName,
@@ -24,61 +22,28 @@ import { world } from "./support/world";
 
 const gitTimeout = process.platform === "win32" ? 60_000 : undefined;
 
-const git = (cwd: string, ...args: string[]): string =>
-  execFileSync("git", args, {
+/** A `jj` command as eta itself runs one: the system `jj`, with no pager or colour. */
+const jj = (cwd: string, ...args: string[]): string =>
+  execFileSync("jj", ["--no-pager", "--color=never", ...args], {
     cwd,
     encoding: "utf8",
-    env: {
-      ...process.env,
-      GIT_AUTHOR_NAME: "Test",
-      GIT_AUTHOR_EMAIL: "test@example.com",
-      GIT_COMMITTER_NAME: "Test",
-      GIT_COMMITTER_EMAIL: "test@example.com",
-    },
+    env: { ...process.env },
+    stdio: ["ignore", "pipe", "pipe"],
   }).trim();
 
+/** A colocated `jj` repository with one commit on its default base. */
 const initGitRepo = async (name = "repo"): Promise<string> => {
   const dir = await tempDir(`eta-branch-${name}-`);
-  git(dir, "init", "-q", "-b", "main");
+  jj(dir, "git", "init", "--colocate", ".");
+  jj(dir, "config", "set", "--repo", "user.name", "t");
+  jj(dir, "config", "set", "--repo", "user.email", "t@t");
   writeFileSync(join(dir, "README.md"), "base\n");
-  git(dir, "add", ".");
-  git(dir, "commit", "-q", "-m", "initial");
+  jj(dir, "commit", "-m", "initial");
   return dir;
 };
 
-/**
- * Deterministically find and write a real git commit whose SHA-1 starts with 7 decimal digits
- * (`/^\d{7}/`), using `node:crypto` to mine the nonce in memory before writing one commit object.
- */
-function createAllNumericPrefixCommit(repoDir: string): string {
-  const tree = git(repoDir, "rev-parse", "HEAD^{tree}");
-  const parent = git(repoDir, "rev-parse", "HEAD");
-  const stamp = "1700000000 +0000";
-  const prefix =
-    `tree ${tree}\n` +
-    `parent ${parent}\n` +
-    `author Test <test@example.com> ${stamp}\n` +
-    `committer Test <test@example.com> ${stamp}\n\n` +
-    `numeric-prefix `;
-
-  for (let nonce = 0; nonce < 50_000_000; nonce += 1) {
-    const body = `${prefix}${nonce}\n`;
-    const byteLen = Buffer.byteLength(body, "utf8");
-    const sha = createHash("sha1")
-      .update(`commit ${byteLen}\0${body}`)
-      .digest("hex");
-    if (/^\d{7}/.test(sha)) {
-      const written = execFileSync(
-        "git",
-        ["hash-object", "-t", "commit", "-w", "--stdin"],
-        { cwd: repoDir, input: body, encoding: "utf8" },
-      ).trim();
-      expect(written).toBe(sha);
-      return written;
-    }
-  }
-  throw new Error("failed to mine a 7-digit numeric commit SHA prefix");
-}
+const changeOf = (cwd: string, revset: string): string =>
+  jj(cwd, "log", "--no-graph", "-r", revset, "-T", "change_id");
 
 const isRun = (system: string): boolean =>
   system.includes("In this task you are");
@@ -346,12 +311,20 @@ describe("board dedupe, numeric commit base, git collision, and legacy compat", 
   });
 
   it(
-    "starts a worktree at an all-numeric 7-digit commit SHA without rewriting to eta/task-<sha>",
+    "passes an all-numeric 7-digit base through as a jj revset without rewriting to eta/task-<sha>",
     async () => {
       const repoDir = await initGitRepo("numeric-sha");
-      const fullSha = createAllNumericPrefixCommit(repoDir);
-      const sha7 = fullSha.slice(0, 7);
-      expect(/^\d{7}$/.test(sha7)).toBe(true);
+      // A bookmark whose name is all digits: the base must stay that revset, not eta/task-<sha>.
+      jj(repoDir, "bookmark", "create", "3339587", "-r", "@-");
+      const expected = jj(
+        repoDir,
+        "log",
+        "--no-graph",
+        "-r",
+        "3339587",
+        "-T",
+        "commit_id",
+      );
 
       const w = await world({ models: finishes() });
       const ada = await w.agent("Ada");
@@ -365,45 +338,55 @@ describe("board dedupe, numeric commit base, git collision, and legacy compat", 
           status: "todo",
           conversationId: group.id,
           workspace: "worktree",
-          base: sha7,
+          base: "3339587",
           branch: "feat/numeric-sha-base",
         },
         { kind: "agent", agentId: ada.id },
       );
-      expect(task.workspace.base).toBe(sha7);
+      expect(task.workspace.base).toBe("3339587");
       await until(() => reviewed(w, task.id));
 
       const detail = taskOf(w, task.id);
       expect(detail.workspace.branch).toBe("feat/numeric-sha-base");
-      expect(git(detail.workspace.path!, "rev-parse", "HEAD")).toBe(fullSha);
+      expect(
+        jj(
+          detail.workspace.path!,
+          "log",
+          "--no-graph",
+          "-r",
+          "@-",
+          "-T",
+          "commit_id",
+        ),
+      ).toBe(expected);
+      // Route X: the semantic branch is suggested only; no local bookmark is created.
+      expect(jj(repoDir, "bookmark", "list")).not.toContain(
+        "feat/numeric-sha-base",
+      );
     },
     gitTimeout,
   );
 
   it(
-    "avoids checking out stale pre-existing local, remote, and active-worktree branches on first run",
+    "keeps an anonymous jj workspace regardless of existing same-named bookmarks and works after removal",
     async () => {
       const repoDir = await initGitRepo("collisions");
       const transport = new LocalTransport();
       const dataDir = await tempDir("eta-branch-data-");
+      const machineId = "m1";
+      const initChange = changeOf(repoDir, "@-");
 
-      // Create stale local branch refs/heads/fix/ci with an unrelated commit.
-      git(repoDir, "checkout", "-q", "-b", "fix/ci");
+      // A stale commit on a sibling line, held by bookmarks that share the semantic branch names.
+      jj(repoDir, "new", initChange);
       writeFileSync(join(repoDir, "STALE.txt"), "stale-commit");
-      git(repoDir, "add", ".");
-      git(repoDir, "commit", "-q", "-m", "stale");
-      git(repoDir, "checkout", "-q", "main");
-      const mainHead = git(repoDir, "rev-parse", "main");
+      jj(repoDir, "commit", "-m", "stale");
+      const staleChange = changeOf(repoDir, "@-");
+      jj(repoDir, "bookmark", "create", "fix/ci", "-r", staleChange);
+      jj(repoDir, "bookmark", "create", "feat/remote-hit", "-r", staleChange);
+      jj(repoDir, "bookmark", "create", "feat/active-hit", "-r", staleChange);
+      // Put the main checkout back on the initial line, so the default base is `initial`.
+      jj(repoDir, "new", initChange);
 
-      // Create fake remote ref refs/remotes/origin/feat/remote-hit.
-      git(repoDir, "update-ref", "refs/remotes/origin/feat/remote-hit", "main");
-
-      // Create an active worktree holding feat/active-hit.
-      const extraWt = join(dataDir, "other-wt");
-      mkdirSync(dataDir, { recursive: true });
-      git(repoDir, "worktree", "add", "-b", "feat/active-hit", extraWt, "main");
-
-      // First run through TaskRunner against stale refs/heads/fix/ci creates fix/ci-2 fresh from main.
       const w = await world({ models: finishes() });
       const ada = await w.agent("Ada");
       const project = await w.project({ path: repoDir });
@@ -412,7 +395,7 @@ describe("board dedupe, numeric commit base, git collision, and legacy compat", 
       const task = w.host.product.board.create(
         {
           title: "Fix CI",
-          description: "Must not check out stale branch",
+          description: "Must not check out stale bookmark",
           status: "todo",
           conversationId: group.id,
           workspace: "worktree",
@@ -423,50 +406,82 @@ describe("board dedupe, numeric commit base, git collision, and legacy compat", 
       await until(() => reviewed(w, task.id));
 
       const detail = taskOf(w, task.id);
-      expect(detail.workspace.branch).toBe("fix/ci-2");
+      // Route X: the semantic branch stays the suggested remote bookmark name; no local bookmark
+      // is created or moved, and the workspace is anonymous.
+      expect(detail.workspace.branch).toBe("fix/ci");
       expect(existsSync(join(detail.workspace.path!, "STALE.txt"))).toBe(false);
-      expect(git(detail.workspace.path!, "rev-parse", "HEAD")).toBe(mainHead);
+      expect(changeOf(detail.workspace.path!, "@-")).toBe(initChange);
       expect(
-        git(detail.workspace.path!, "rev-parse", "--abbrev-ref", "HEAD"),
-      ).toBe("fix/ci-2");
+        jj(repoDir, "log", "--no-graph", "-r", "fix/ci", "-T", "change_id"),
+      ).toBe(staleChange);
 
-      // Remote-tracking collision creates feat/remote-hit-2.
-      const remoteRes = await prepareWorktree(transport, {
-        projectPath: repoDir,
-        projectId: project.id,
-        number: 10,
-        branch: "feat/remote-hit",
-        reattach: false,
-        root: shellQuote(dataDir),
-      });
-      expect(remoteRes.branch).toBe("feat/remote-hit-2");
+      for (const [number, branch] of [
+        [10, "feat/remote-hit"],
+        [11, "feat/active-hit"],
+      ] as const) {
+        const prepared = await prepareWorktree(transport, {
+          projectPath: repoDir,
+          projectId: project.id,
+          number,
+          branch,
+          machineId,
+          taskId: `t${number}`,
+          title: "Collision",
+          root: dataDir,
+        });
+        expect(prepared.branch).toBe(branch);
+        expect(existsSync(join(prepared.path, "STALE.txt"))).toBe(false);
+        expect(changeOf(prepared.path, "@-")).toBe(initChange);
+        expect(
+          await removeWorktree(transport, {
+            projectPath: repoDir,
+            path: prepared.path,
+            machineId,
+          }),
+        ).toBe("removed");
+      }
 
-      // Active worktree collision creates feat/active-hit-2.
-      const activeRes = await prepareWorktree(transport, {
-        projectPath: repoDir,
-        projectId: project.id,
-        number: 11,
-        branch: "feat/active-hit",
-        reattach: false,
-        root: shellQuote(dataDir),
-      });
-      expect(activeRes.branch).toBe("feat/active-hit-2");
+      // The existing bookmarks are untouched: eta pushed none of them.
+      expect(
+        jj(
+          repoDir,
+          "log",
+          "--no-graph",
+          "-r",
+          "feat/remote-hit",
+          "-T",
+          "change_id",
+        ),
+      ).toBe(staleChange);
+      expect(
+        jj(
+          repoDir,
+          "log",
+          "--no-graph",
+          "-r",
+          "feat/active-hit",
+          "-T",
+          "change_id",
+        ),
+      ).toBe(staleChange);
 
-      // Re-attach preserves legacy persisted eta/task-7 branch after removeWorktree.
-      git(repoDir, "branch", "eta/task-7", "main");
-      const reattached = await prepareWorktree(transport, {
+      // A legacy eta/task-7 suggested name makes an anonymous workspace again after removal.
+      const first = await prepareWorktree(transport, {
         projectPath: repoDir,
         projectId: project.id,
         number: 7,
         branch: "eta/task-7",
-        reattach: true,
-        root: shellQuote(dataDir),
+        machineId,
+        taskId: "t7",
+        title: "Seven",
+        root: dataDir,
       });
-      expect(reattached.branch).toBe("eta/task-7");
+      expect(first.branch).toBe("eta/task-7");
       expect(
         await removeWorktree(transport, {
           projectPath: repoDir,
-          path: reattached.path,
+          path: first.path,
+          machineId,
         }),
       ).toBe("removed");
       const reattachedAgain = await prepareWorktree(transport, {
@@ -474,10 +489,14 @@ describe("board dedupe, numeric commit base, git collision, and legacy compat", 
         projectId: project.id,
         number: 7,
         branch: "eta/task-7",
-        reattach: true,
-        root: shellQuote(dataDir),
+        machineId,
+        taskId: "t7",
+        title: "Seven",
+        root: dataDir,
       });
       expect(reattachedAgain.branch).toBe("eta/task-7");
+      expect(existsSync(reattachedAgain.path)).toBe(true);
+      expect(jj(repoDir, "bookmark", "list")).not.toContain("eta/task-7");
     },
     gitTimeout,
   );

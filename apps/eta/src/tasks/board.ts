@@ -925,6 +925,50 @@ export class TaskBoard {
     return this.#detailOf(this.#existing(task.id));
   }
 
+  /**
+   * Change what `taskId` waits for in one write: edges in `remove` are taken away, then edges in
+   * `add` are added or updated in place (`requireDone`). Doing both apart would open a window where
+   * the task waits for nothing and the queue could start it; here the graph is checked and settled
+   * once, after every change is in. A missing edge to remove, a cycle, a cancelled task or a task
+   * that does not exist rolls the whole batch back.
+   */
+  updateDependencies(
+    taskId: string,
+    input: {
+      remove?: readonly string[] | undefined;
+      add?: readonly DependencyInput[] | undefined;
+    },
+    actor: TaskActor,
+  ): BoardTaskDetail {
+    const task = this.#existing(taskId);
+    const removes = (input.remove ?? []).map((ref) => this.#named(ref));
+    const adds = input.add ?? [];
+    if (removes.length === 0 && adds.length === 0)
+      return this.#detailOf(this.#existing(task.id));
+    const touched = new Set<string>();
+    this.#commit(task.id, "changed", () => {
+      for (const target of removes) {
+        const removed = this.#deps.tasks.removeDependency(task.id, target.id);
+        if (!removed)
+          throw new Error(
+            `#${task.number} does not wait for #${target.number}`,
+          );
+        this.#deps.tasks.record(task.id, "dependency", actor, {
+          data: { action: "removed", ...this.#refOf(target) },
+        });
+        touched.add(target.id);
+      }
+      for (const edge of adds) {
+        const target = this.#named(edge.task);
+        this.#addEdge(task.id, target.id, edge.requireDone === true, actor);
+        touched.add(target.id);
+      }
+    });
+    for (const id of touched) this.#announce(id, "changed", []);
+    this.#graphChanged();
+    return this.#detailOf(this.#existing(task.id));
+  }
+
   /** `taskId` no longer waits for `dependsOn`. A task the system blocked on it may start again. */
   removeDependency(
     taskId: string,

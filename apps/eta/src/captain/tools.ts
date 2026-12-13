@@ -539,13 +539,15 @@ export function captainSessionTools(
           base: Type.Optional(
             Type.String({
               description:
-                "Git branch, tag, or commit SHA the worktree starts from (task stacking uses `dependsOn`).",
+                "A `jj` revset (a change id, a bookmark, `trunk()`, …) or `#N` naming another " +
+                "task, the workspace starts at. Explicit overrides the automatic fan-in of " +
+                "what the task depends on.",
             }),
           ),
           branch: Type.Optional(
             Type.String({
               description:
-                "Optional semantic git branch name for a `worktree` task (falls back to title/id derivation when omitted or invalid).",
+                "Optional suggested bookmark name for a remote `jj git push` or PR in a `worktree` task (falls back to `eta/task-<N>` when omitted or invalid). Local execution is an anonymous jj workspace and creates no local branch.",
             }),
           ),
           parent: Type.Optional(
@@ -2067,7 +2069,7 @@ export function captainSessionTools(
       },
     });
 
-    return [
+    const tools = [
       listAgents,
       readAgent,
       listConversations,
@@ -2115,6 +2117,7 @@ export function captainSessionTools(
       proposeRoutine,
       updateRoutine,
     ].map((tool) => toKernelTool(tool, () => undefined)) as KernelTool[];
+    return tools;
   };
 }
 

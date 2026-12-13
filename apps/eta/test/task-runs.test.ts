@@ -46,20 +46,28 @@ const finishes =
         ? say("finished")
         : call("finish_task", { summary });
 
-const git = (cwd: string, ...args: string[]): string =>
-  execFileSync(
-    "git",
-    ["-c", "user.email=t@example.com", "-c", "user.name=t", ...args],
-    { cwd, encoding: "utf8" },
-  ).trim();
+/** A `jj` command as eta itself runs one: the system `jj`, with no pager or colour. */
+const jj = (cwd: string, ...args: string[]): string =>
+  execFileSync("jj", ["--no-pager", "--color=never", ...args], {
+    cwd,
+    encoding: "utf8",
+    env: { ...process.env },
+    stdio: ["ignore", "pipe", "ignore"],
+  }).trim();
 
-/** A directory that is a git repository with one commit. */
+/** A directory that is a jj repository (colocated) with one commit. */
 async function repo(): Promise<string> {
   const dir = await tempDir("eta-repo-");
-  git(dir, "init", "-q", "-b", "main");
-  git(dir, "commit", "-q", "--allow-empty", "-m", "init");
+  jj(dir, "git", "init", "--colocate", ".");
+  jj(dir, "config", "set", "--repo", "user.name", "t");
+  jj(dir, "config", "set", "--repo", "user.email", "t@example.com");
+  jj(dir, "commit", "-m", "init");
   return dir;
 }
+
+/** The change id `revset` resolves to in `cwd`, as jj spells it. */
+const changeId = (cwd: string, revset: string): string =>
+  jj(cwd, "log", "--no-graph", "-r", revset, "-T", 'change_id ++ "\\n"');
 
 async function room(
   respond: (
@@ -574,16 +582,13 @@ describe("a task run", () => {
       branch: "feat/add-a-file",
     });
     expect(runsOf(r.w, task.id)[0]!.workspace).toBe(where);
-    // The branch is the project's, the worktree is outside its directory, and both stay.
-    expect(git(dir, "branch", "--list", "feat/add-a-file")).toContain(
-      "feat/add-a-file",
-    );
-    expect(git(dir, "worktree", "list")).toContain(where.replaceAll("\\", "/"));
-    expect(git(dir, "status", "--porcelain")).toBe("");
+    // It is a workspace of the project, outside its directory: the checkout keeps its own.
+    expect(jj(dir, "workspace", "list")).toContain("eta-task-1");
+    expect(jj(where, "workspace", "root")).toBe(await realpath(where));
     expect(existsSync(where)).toBe(true);
-    expect(git(where, "rev-parse", "--abbrev-ref", "HEAD")).toBe(
-      "feat/add-a-file",
-    );
+    expect(jj(dir, "log", "--no-graph", "-r", "@", "-T", "empty")).toBe("true");
+    // Route X: the semantic branch is only a suggested remote bookmark; no local bookmark is made.
+    expect(jj(dir, "bookmark", "list")).not.toContain("feat/add-a-file");
 
     // A rerun finds its way back to the same files.
     await r.w.client.call("tasks", "rerun", { taskId: task.id });
@@ -593,26 +598,41 @@ describe("a task run", () => {
     expect(runsOf(r.w, task.id)[1]!.workspace).toBe(where);
   });
 
-  it("starts a worktree at the branch the task names, not the checkout's HEAD", async () => {
+  it("starts a workspace at the base the task names, not the checkout's own change", async () => {
     const dir = await repo();
-    // A second line the checkout is not on: the task's worktree must start there.
-    git(dir, "switch", "-q", "-c", "side-line");
-    git(dir, "commit", "-q", "--allow-empty", "-m", "side work");
-    const side = git(dir, "rev-parse", "HEAD");
-    git(dir, "switch", "-q", "main");
+    // A second line the checkout is not on: the task's change must start there.
+    await writeFile(join(dir, "side.txt"), "side");
+    jj(dir, "commit", "-m", "side work");
+    jj(dir, "bookmark", "create", "side-line", "-r", "@-");
+    const side = changeId(dir, "side-line");
     const r = await room(finishes(), { dir });
     const task = make(r, "On the side", "worktree", { base: "side-line" });
     await until(() => reviewed(r.w, task.id));
     expect(taskOf(r.w, task.id).workspace.base).toBe("side-line");
     const where = join(r.w.host.dataDir, "worktrees", r.project.id, "task-1");
-    expect(git(where, "rev-parse", "HEAD")).toBe(side);
-    expect(git(dir, "rev-parse", "main")).not.toBe(side);
+    expect(changeId(where, "@-")).toBe(side);
+    expect(existsSync(join(where, "side.txt"))).toBe(true);
   });
 
-  it("starts a stacked task on its dependency's semantic branch via dependsOn", async () => {
+  it("resolves a `#number` base to the change that task produced", async () => {
     const dir = await repo();
-    const r = await room(finishes(), { dir });
-    const first = make(r, "First", "worktree", { base: "main" });
+    // The first task produces a change, which is what the second one is built on.
+    const r = await room(
+      async (request) => {
+        if (!isRun(request)) return say("ok");
+        if (request.lastRole === "toolResult") return say("finished");
+        const brief = request.transcript[0] ?? "";
+        const where = /You work in (\S+), an isolated jj workspace/.exec(brief);
+        if (numberOf(request) === 1 && where !== null) {
+          const path = where[1]!.replace(/,$/, "");
+          await writeFile(join(path, "one.txt"), "1");
+          jj(path, "commit", "-m", "first work");
+        }
+        return call("finish_task", { summary: "ok" });
+      },
+      { dir },
+    );
+    const first = make(r, "First", "worktree");
     await until(() => reviewed(r.w, first.id));
     const firstBranch = taskOf(r.w, first.id).workspace.branch!;
     expect(firstBranch).toBe("feat/first");
@@ -635,9 +655,10 @@ describe("a task run", () => {
       r.project.id,
       `task-${second.number}`,
     );
-    expect(git(where, "rev-parse", "--abbrev-ref", "HEAD")).toBe("feat/second");
-    expect(git(where, "merge-base", firstBranch, "HEAD")).toBe(
-      git(where, "rev-parse", firstBranch),
+    // The second task's change sits on the first task's, because that is what the base named.
+    expect(existsSync(join(where, "one.txt"))).toBe(true);
+    expect(changeId(where, "@-")).toBe(
+      changeId(where, 'description(glob:"first*")'),
     );
   });
 
@@ -677,7 +698,7 @@ describe("a task run", () => {
       return { heard, drafts };
     }
     const plain = await drafting(undefined, ["worktree", undefined]);
-    expect(plain.heard[0]).toMatch(/not a git repository/);
+    expect(plain.heard[0]).toMatch(/not a jj repository/);
     expect(plain.drafts).toEqual(["local"]);
     const repository = await drafting(await repo(), [undefined, "local"]);
     expect(repository.drafts).toEqual(["worktree", "local"]);
@@ -1319,38 +1340,33 @@ describe("a task run on a daemon's machine", () => {
   });
 
   it.skipIf(process.platform === "win32")(
-    "makes its worktree on the daemon's machine",
+    "makes its workspace on the daemon's machine",
     async () => {
-      const home = await tempDir("eta-home-");
-      const saved = process.env.HOME;
-      process.env.HOME = home;
-      try {
-        const { r, ada, group } = await remote(finishes());
-        git(r.dir, "init", "-q", "-b", "main");
-        git(r.dir, "commit", "-q", "--allow-empty", "-m", "init");
-        const task = make({ w: r, ada, group }, "Branchy", "worktree");
-        await until(() => reviewed(r, task.id));
-        const where = join(
-          home,
-          ".eta",
-          "worktrees",
-          r.remoteProject.id,
-          "task-1",
-        );
-        expect(taskOf(r, task.id).workspace).toMatchObject({
-          mode: "worktree",
-          path: where,
-          branch: "feat/branchy",
-        });
-        expect(existsSync(where)).toBe(true);
-        expect(existsSync(join(r.host.dataDir, "worktrees"))).toBe(false);
-        expect(git(r.dir, "branch", "--list", "feat/branchy")).toContain(
-          "feat/branchy",
-        );
-      } finally {
-        if (saved === undefined) delete process.env.HOME;
-        else process.env.HOME = saved;
-      }
+      const { r, ada, group } = await remote(finishes());
+      jj(r.dir, "git", "init", "--colocate", ".");
+      jj(r.dir, "config", "set", "--repo", "user.name", "t");
+      jj(r.dir, "config", "set", "--repo", "user.email", "t@example.com");
+      jj(r.dir, "commit", "-m", "init");
+      const task = make({ w: r, ada, group }, "Branchy", "worktree");
+      await until(() => reviewed(r, task.id));
+      // The workspace lives in the daemon's own eta data (`<its home>/.eta`), not the primary's.
+      const where = join(
+        r.daemon.dataDir,
+        ".eta",
+        "worktrees",
+        r.remoteProject.id,
+        "task-1",
+      );
+      expect(taskOf(r, task.id).workspace).toMatchObject({
+        mode: "worktree",
+        path: where,
+        branch: "feat/branchy",
+      });
+      expect(existsSync(where)).toBe(true);
+      expect(existsSync(join(r.host.dataDir, "worktrees"))).toBe(false);
+      expect(jj(r.dir, "workspace", "list")).toContain("eta-task-1");
+      // Route X: local work is an anonymous workspace; the semantic name is not a local bookmark.
+      expect(jj(r.dir, "bookmark", "list")).not.toContain("feat/branchy");
     },
   );
 

@@ -31,6 +31,7 @@ import type { AgentStore } from "../agents/store";
 import type { SessionHooks } from "../session-hooks";
 import type { TaskAsks } from "./asks";
 import type { TaskBoard } from "./board";
+import type { JjStore, JjTaskState } from "./jj/store";
 import type { ParkOutcome, TaskRunner } from "./runner";
 import type { RunRecord } from "./runs";
 import type { TaskRecord } from "./store";
@@ -51,7 +52,6 @@ import { resolveNamed } from "../conversations/routing";
 import { heldIn, taskOf } from "../session-owner";
 import { taskWatchSchema } from "../watches/schema";
 import { ARCHIVED_RULE, archivedNote, archivedSaid } from "./archived";
-import { resolveTaskBranch } from "./branch";
 import { GROUP_WAKE_BUDGET } from "./group-wake";
 import { executorOf } from "./store";
 
@@ -184,6 +184,19 @@ function routeSaid(
   return ` It goes to ${names.join(", ")}.`;
 }
 
+/**
+ * What a coordinator-side task tool says about an isolated `worktree` task: that workspace only
+ * produces its own change, so landing and `main`/shared-bookmark moves stay in the main checkout.
+ * Limited to `worktree`: a `local` task works in the project directory itself, and ordinary
+ * repository operations (such as `jj git init`) are unaffected.
+ */
+const WORKTREE_LANDING_NOTE =
+  " A task with `workspace: worktree` runs in an isolated jj workspace (`eta-task-<N>`) that only " +
+  "produces its own change: do not tell its executor to move `main` or a shared bookmark, or to " +
+  "run landing there — landing belongs in the project's main checkout. This applies only to " +
+  "`worktree` tasks: `local` tasks work in the project directory itself, and ordinary repository " +
+  "operations (such as `jj git init`) are unaffected.";
+
 /** What the tools need to know about the places tasks run in. */
 export interface WorkspaceChoice {
   /**
@@ -204,6 +217,11 @@ export interface TaskToolDeps {
   /** Where the executor's questions go to the agent that made the task first. */
   asks?: Pick<TaskAsks, "answer" | "escalate">;
   workspaceFor: WorkspaceChoice;
+  /**
+   * Where a task's recorded `jj` workspace state is read. Absent (or no row for the task), task
+   * tools fall back to the task's own workspace fields and say nothing about a change.
+   */
+  jjStore?: Pick<JjStore, "getTask"> | undefined;
   /** Describe a linked group only when this agent is still a member. */
   groupInfo: (conversationId: string, agentId: string) => string;
   captain?: {
@@ -255,9 +273,9 @@ const workspaceParameter = Type.Optional(
     TASK_WORKSPACE_MODES.map((mode) => Type.Literal(mode)),
     {
       description:
-        "Where the executor works: `worktree` (a git worktree of the project on its own branch, " +
-        "kept after the run; the default for a git project) or `local` (the project directory " +
-        "itself; the only choice when the project is not a git repository)",
+        "Where the executor works: `worktree` (an isolated jj workspace of the project, kept " +
+        "after the run; the default for a jj repository) or `local` (the project directory " +
+        "itself; the only choice when the project is not a jj repository)",
     },
   ),
 );
@@ -265,8 +283,10 @@ const workspaceParameter = Type.Optional(
 const branchParameter = Type.Optional(
   Type.String({
     description:
-      "Optional semantic git branch name for a `worktree` task (e.g. `feat/oauth-pkce`). " +
-      "Invalid, trunk (`main`/`master`), or reserved names safely fall back to a sanitized or title-derived branch.",
+      "Optional suggested bookmark name for a remote `jj git push` or PR (e.g. `feat/oauth-pkce`). " +
+      "Local execution is an anonymous jj workspace (eta-task-<N>) that creates no local branch; " +
+      "the name is only the suggested remote bookmark. Invalid, trunk (`main`/`master`), or " +
+      "reserved names safely fall back to a sanitized or title-derived name.",
   }),
 );
 
@@ -280,7 +300,9 @@ const dependsOnParameter = Type.Optional(
       requireDone: Type.Optional(
         Type.Boolean({
           description:
-            "Only done resolves it. By default the other task in review is enough to start.",
+            "Only done resolves it. Defaults to false (leave unset) so JJ concurrent fan-in can " +
+            "run and finish the DAG in parallel; set true only for a few foundation, contract or " +
+            "high-risk gate tasks.",
         }),
       ),
     }),
@@ -288,9 +310,45 @@ const dependsOnParameter = Type.Optional(
       description:
         "Tasks this one waits for: its work starts only once every one of them is in review or " +
         "done (done only, with requireDone). Use it to order work that builds on other work; " +
-        "independent tasks run in parallel. With exactly one dependency in the same project and " +
-        "no base, the worktree starts from that task's branch. A cycle, or a cancelled task, is " +
-        "refused.",
+        "independent tasks run in parallel. Without a `base`, the workspace is made by " +
+        "multi-parent `jj` fan-in from what they produced: every dependency in this project that " +
+        "produced a change takes part, in_review or done alike, one with no code (research, a " +
+        "suggestion, a `local` task) is skipped, and when a code dependency is done the project's " +
+        "baseline joins too, since its code may already be squashed into it; `heads(...)` folds a " +
+        "chain or a diamond into the one or two parents `@` needs, so nothing has to reach the " +
+        "main line first. A cycle, or a cancelled task, is refused.",
+    },
+  ),
+);
+
+const updateAddDependenciesParameter = Type.Optional(
+  Type.Array(
+    Type.Object({
+      task: Type.String({
+        description: "The task waited for: its number (12 or #12) or id",
+      }),
+      requireDone: Type.Optional(
+        Type.Boolean({
+          description:
+            "Only done resolves it. Defaults to false (leave unset) so JJ concurrent fan-in can " +
+            "run and finish the DAG in parallel; set true only for a few foundation, contract or " +
+            "high-risk gate tasks.",
+        }),
+      ),
+    }),
+    {
+      description:
+        "Tasks this one waits for: its work starts only once every one of them is in review or " +
+        "done (done only, with requireDone). Use it to order work that builds on other work; " +
+        "independent tasks run in parallel. Without a `base`, the workspace is made by " +
+        "multi-parent `jj` fan-in from what they produced: every dependency in this project that " +
+        "produced a change takes part, in_review or done alike, one with no code (research, a " +
+        "suggestion, a `local` task) is skipped, and when a code dependency is done the project's " +
+        "baseline joins too, since its code may already be squashed into it; `heads(...)` folds a " +
+        "chain or a diamond into the one or two parents `@` needs, so nothing has to reach the " +
+        "main line first. A cycle, or a cancelled task, is refused. If an edge is already there, " +
+        "passing it here updates `requireDone` in place: there is no need to remove it first; a " +
+        "batch with any refused edge changes nothing.",
     },
   ),
 );
@@ -316,6 +374,8 @@ const edgeLine = (edge: TaskDependencyView): string =>
 /** The reading tools every task session has, and the helpers they share. */
 function reading(deps: TaskToolDeps) {
   const { board, agents } = deps;
+  const jjOf = (taskId: string): JjTaskState | undefined =>
+    deps.jjStore?.getTask(taskId);
   /** Who, in words: an agent by its name, the user and the system as themselves. */
   const whoIs = (by: TaskActor): string =>
     by.kind === "agent"
@@ -346,6 +406,11 @@ function reading(deps: TaskToolDeps) {
     const parent =
       task.parentId == null ? undefined : board.find(task.parentId);
     const away = archived(task);
+    const jj = jjOf(task.id);
+    const tags: string[] = [];
+    if (jj?.headChangeId != null) tags.push(`change:${jj.headChangeId}`);
+    if (jj?.hasConflict === true) tags.push("[conflict]");
+    if (jj?.uncommittedWorkingCopy === true) tags.push("[uncommitted]");
     return (
       `#${task.number} [${task.status}]${away === undefined ? "" : " [archived]"} ${task.title} — ` +
       `${task.runStatus === null ? "never run" : `run ${task.runStatus}`}, ` +
@@ -361,7 +426,9 @@ function reading(deps: TaskToolDeps) {
         waits.length === 0
           ? ""
           : `; waits for ${waits.map((edge) => `#${edge.number}${edge.state === "cancelled" ? " (cancelled)" : ""}${edge.via === null ? "" : ` (via #${edge.via})`}`).join(", ")}`
-      }${away === undefined ? "" : `; archived: ${away}`}`
+      }${away === undefined ? "" : `; archived: ${away}`}${
+        tags.length === 0 ? "" : `; ${tags.join(" ")}`
+      }`
     );
   };
 
@@ -535,17 +602,20 @@ function reading(deps: TaskToolDeps) {
         const record = taskOf(args.task);
         const task = board.detail(record.id)!;
         const timeline = board.activity(task.id).map(entry).join("\n");
+        const jj = jjOf(task.id);
         const where =
-          task.workspace.mode === "worktree"
-            ? `a git worktree${task.workspace.path === null ? "" : ` at ${task.workspace.path}`} on branch ${
-                task.workspace.branch ??
-                resolveTaskBranch({
-                  title: task.title,
-                  taskId: task.id,
-                  base: task.workspace.base,
-                })
-              }`
-            : "the project directory";
+          jj !== undefined
+            ? `an isolated jj workspace (\`${jj.workspaceName}\`) at ${jj.workspacePath}`
+            : task.workspace.mode === "worktree"
+              ? `an isolated jj workspace${task.workspace.path === null ? "" : ` at ${task.workspace.path}`}${task.workspace.branch === null ? "" : ` (suggested remote bookmark: ${task.workspace.branch}; no local branch created)`}`
+              : "the project directory";
+        const flags: string[] = [];
+        if (jj?.uncommittedWorkingCopy === true) flags.push("uncommitted");
+        if (jj?.hasConflict === true) flags.push("has_conflict");
+        const jjBlock =
+          jj === undefined
+            ? ""
+            : `\nJJ state:\nWorkspace: ${jj.workspaceName} (${jj.workspacePath})\nHead change: ${jj.headChangeId ?? "none (not sealed / no code change)"}\nBase changes: ${jj.baseChangeIds.length === 0 ? "none recorded" : jj.baseChangeIds.join(", ")}${flags.length === 0 ? "" : `\nFlags: ${flags.join(", ")}`}`;
         const runs = task.runs
           .map(
             (run) =>
@@ -574,7 +644,7 @@ function reading(deps: TaskToolDeps) {
             ? ""
             : `\nArchived: ${away}. Changing or commenting on it brings it back onto the board.`;
         return text(
-          `${line(task)}${archivedPart}\nWorks in ${where}.\n\n${task.description}\n\n${graph.length === 0 ? "" : `${graph.join("\n\n")}\n\n`}Runs:\n${runs === "" ? "(none)" : runs}\n\nTimeline:\n${timeline}`,
+          `${line(task)}${archivedPart}\nWorks in ${where}.${jjBlock}\n\n${task.description}\n\n${graph.length === 0 ? "" : `${graph.join("\n\n")}\n\n`}Runs:\n${runs === "" ? "(none)" : runs}\n\nTimeline:\n${timeline}`,
           { id: task.id, number: task.number },
         );
       } catch (error) {
@@ -616,7 +686,8 @@ function conversationTools(
       "who knows nothing else, and put what you have established in `decided`. This is how work " +
       "leaves a conversation: `create_task` is for when the user named a task themselves. " +
       "By default a confirmed draft starts at once; give `status: backlog` for work to plan now " +
-      "and leave for the user to start, which puts it on the board without running it.",
+      "and leave for the user to start, which puts it on the board without running it." +
+      WORKTREE_LANDING_NOTE,
     parameters: Type.Object({
       title: Type.String({
         description: "A short title for this piece of work",
@@ -650,10 +721,12 @@ function conversationTools(
       base: Type.Optional(
         Type.String({
           description:
-            "A git branch, tag, or commit SHA that the task's worktree starts at (task stacking " +
-            "uses `dependsOn`, not `#N` here). Write it whenever the work does not belong to the " +
-            "project checkout's current line: an executor in an isolated session cannot guess it. " +
-            "Absent is the project checkout's HEAD.",
+            "A `jj` revset (a change id, a bookmark, `trunk()`, …) or `#N` naming another " +
+            "task, that the task's workspace starts at, as its single parent. Explicit " +
+            "overrides the automatic fan-in: the task still waits for its dependencies, but " +
+            "starts from exactly this revision, which is how it gets a baseline of its own. " +
+            "Absent inherits the code they produced (a multi-parent `jj` merge; the project's " +
+            "default base when none did).",
         }),
       ),
       branch: branchParameter,
@@ -695,7 +768,7 @@ function conversationTools(
         const draftBranch =
           typeof row.data.branch === "string" ? row.data.branch : undefined;
         return text(
-          `Drafted "${args.title}" (draftId: ${row.id}) for the user to confirm${later ? "; once confirmed it waits in the backlog until the user starts it, and" : ";"} it will run in ${workspace === "worktree" ? "a git worktree" : "the project directory"}${draftBranch === undefined ? "" : ` on branch ${draftBranch}`}${base === undefined ? "" : ` based on ${base}`}${resolvedAssignee === undefined ? "" : `, executed by ${resolvedAssignee}`}.`,
+          `Drafted "${args.title}" (draftId: ${row.id}) for the user to confirm${later ? "; once confirmed it waits in the backlog until the user starts it, and" : ";"} it will run in ${workspace === "worktree" ? "an isolated jj workspace" : "the project directory"}${draftBranch === undefined ? "" : ` (suggested remote bookmark ${draftBranch}; no local branch created)`}${base === undefined ? "" : ` based on ${base}`}${resolvedAssignee === undefined ? "" : `, executed by ${resolvedAssignee}`}.`,
           { messageId: row.id, draftId: row.id },
         );
       } catch (error) {
@@ -750,13 +823,13 @@ function conversationTools(
       base: Type.Optional(
         Type.String({
           description:
-            "Updated git branch, tag, or commit SHA (empty string clears it; task stacking uses `dependsOn`).",
+            "Updated `jj` revset or `#N` naming another task (empty string clears it; explicit overrides the automatic fan-in of dependencies).",
         }),
       ),
       branch: Type.Optional(
         Type.String({
           description:
-            "Updated semantic git branch name for a `worktree` task (empty string clears it so the host derives one from the title).",
+            "Updated suggested bookmark name for a remote `jj git push` or PR in a `worktree` task (empty string clears it; local execution is an anonymous jj workspace and creates no local branch).",
         }),
       ),
       assignee: Type.Optional(
@@ -814,7 +887,7 @@ function conversationTools(
           typeof data.assignee === "string" ? nameOf(data.assignee) : undefined;
         const later = data.status === "backlog";
         return text(
-          `Updated draft "${String(data.title ?? "")}" (draftId: ${row.id}) for the user to confirm${later ? "; once confirmed it waits in the backlog until the user starts it, and" : ";"} it will run in ${data.workspace === "worktree" ? "a git worktree" : "the project directory"}${typeof data.branch === "string" ? ` on branch ${data.branch}` : ""}${typeof data.base === "string" ? ` based on ${data.base}` : ""}${resolvedAssignee === undefined ? "" : `, executed by ${resolvedAssignee}`}.`,
+          `Updated draft "${String(data.title ?? "")}" (draftId: ${row.id}) for the user to confirm${later ? "; once confirmed it waits in the backlog until the user starts it, and" : ";"} it will run in ${data.workspace === "worktree" ? "an isolated jj workspace" : "the project directory"}${typeof data.branch === "string" ? ` (suggested remote bookmark ${data.branch}; no local branch created)` : ""}${typeof data.base === "string" ? ` based on ${data.base}` : ""}${resolvedAssignee === undefined ? "" : `, executed by ${resolvedAssignee}`}.`,
           { messageId: row.id, draftId: row.id },
         );
       } catch (error) {
@@ -830,7 +903,8 @@ function conversationTools(
       "Create a task on the board at once, linked to this conversation, and start on it: the " +
       "executor (you, or `assignee` if specified) runs it in a fresh session that does not see " +
       "this conversation. Drafting first is the rule, not a suggestion: unless the user named the " +
-      "task themselves, propose it with `draft_task` and let the user decide.",
+      "task themselves, propose it with `draft_task` and let the user decide." +
+      WORKTREE_LANDING_NOTE,
     parameters: Type.Object({
       title: Type.String({ description: "A short title" }),
       description: Type.Optional(
@@ -849,10 +923,12 @@ function conversationTools(
       base: Type.Optional(
         Type.String({
           description:
-            "A git branch, tag, or commit SHA that the task's worktree starts at (task stacking " +
-            "uses `dependsOn`, not `#N` here). Write it whenever the work does not belong to the " +
-            "project checkout's current line: an executor in an isolated session cannot guess it. " +
-            "Absent is the project checkout's HEAD.",
+            "A `jj` revset (a change id, a bookmark, `trunk()`, …) or `#N` naming another " +
+            "task, that the task's workspace starts at, as its single parent. Explicit " +
+            "overrides the automatic fan-in: the task still waits for its dependencies, but " +
+            "starts from exactly this revision, which is how it gets a baseline of its own. " +
+            "Absent inherits the code they produced (a multi-parent `jj` merge; the project's " +
+            "default base when none did).",
         }),
       ),
       branch: branchParameter,
@@ -922,7 +998,9 @@ function conversationTools(
         status: Type.Optional(
           Type.String({
             description:
-              "backlog, todo, in_progress, in_review, done, blocked or cancelled",
+              "backlog, todo, in_progress, in_review, done, blocked or cancelled. Moving backlog " +
+              "to todo does not create or queue a run by itself: pass start: true to queue the " +
+              "executor's run.",
           }),
         ),
         parent: Type.Optional(
@@ -931,17 +1009,20 @@ function conversationTools(
               "Make it a subtask of this task (number or id), or of none with an empty string",
           }),
         ),
-        addDependencies: dependsOnParameter,
+        addDependencies: updateAddDependenciesParameter,
         removeDependencies: Type.Optional(
           Type.Array(Type.String(), {
             description:
-              "Tasks this one should no longer wait for: numbers (12 or #12) or ids",
+              "Tasks this one should no longer wait for: numbers (12 or #12) or ids. Combines " +
+              "with addDependencies in one atomic update.",
           }),
         ),
         start: Type.Optional(
           Type.Boolean({
             description:
-              "Start the executor's run, or carry it on in its session when the task ran before. A run already going or queued is left as it is",
+              "Start the executor's run, or carry it on in its session when the task ran before. " +
+              "Pass start: true when moving backlog to todo needs a run queued. A run already " +
+              "going or queued is left as it is",
           }),
         ),
         stopRun: Type.Optional(
@@ -967,13 +1048,10 @@ function conversationTools(
         const archived = archivedNotice.before(id);
         if (parent !== undefined)
           board.setParent(id, parent.trim() === "" ? null : parent, actor);
-        for (const other of removeDependencies ?? [])
-          board.removeDependency(id, other, actor);
-        for (const edge of addDependencies ?? [])
-          board.addDependency(
+        if (removeDependencies !== undefined || addDependencies !== undefined)
+          board.updateDependencies(
             id,
-            edge.task,
-            { requireDone: edge.requireDone },
+            { remove: removeDependencies, add: addDependencies },
             actor,
           );
         const task = board.update(id, fields, actor, { start, stopRun });
@@ -994,7 +1072,7 @@ function conversationTools(
       `Comment on a task. The comment is on its timeline and in its card, and if a run of its ` +
       `executor is working it reads the comment and carries on with it. ${commentRouting("conversation")} ${
         ARCHIVED_RULE
-      }`,
+      }${WORKTREE_LANDING_NOTE}`,
     parameters: Type.Object({
       task: Type.String({ description: "The task's number (12 or #12) or id" }),
       body: Type.String({ description: "What to say" }),
@@ -1290,7 +1368,7 @@ function runTools(
       base: Type.Optional(
         Type.String({
           description:
-            "A git branch, tag, or commit SHA its worktree starts at (task stacking uses `dependsOn`, not `#N` here). Absent with exactly one dependency in this project: that task's branch; else the project checkout's HEAD.",
+            "A `jj` revset (a change id, a bookmark, `trunk()`, …) or `#N` naming another task, its workspace starts at, as its single parent; explicit overrides the fan-in of what the subtask inherits. Absent: the code its dependencies produced, by multi-parent `jj` merge, or the project's default base when none did.",
         }),
       ),
       branch: branchParameter,
@@ -1393,10 +1471,13 @@ function runTools(
       "Say that you are done with this task, or that you cannot go on without the user. The " +
       "summary becomes a comment on the task and is posted in the conversation the task came " +
       "from, in your name, and the task moves to review for the user to accept. Deliver first: " +
-      "code as a pushed branch with a pull request (in the user's own checkout, commits or " +
-      "changes listed in the summary), anything else as an artifact on the task, a short answer " +
-      "in the summary itself; uncommitted or unpushed work is not delivered. The summary links " +
-      "the delivery, says what the user should check, and states any decision they have to make. " +
+      "code as a change sealed in the task's workspace (`jj commit`, which leaves it in `@-` " +
+      "with a stable change id and `@` blank, or `jj squash` on a rework), and the change id in " +
+      "the summary; anything else as an artifact on the task, a short answer in the summary " +
+      "itself. A push or a pull request is not part of delivery unless the project requires a " +
+      "remote push; work left unsealed in `@` is not delivered. The summary names the change id " +
+      "or the artifact, says what the user should check, and states any decision they have to " +
+      "make. " +
       "With blocked, say what you need instead. Call it when you are done: a run that stops " +
       "without it is reminded once, then fails. When the task is linked to a group, the result " +
       "is posted there; notify @-mentions members of that group in it (including your group " +
@@ -1424,16 +1505,13 @@ function runTools(
     async execute(args) {
       try {
         const run = workingRun();
-        const status = args.status ?? "in_review";
-        const said = runner.submit(run.id, {
-          summary: args.summary,
-          status,
-          notify: args.notify,
-        });
-        // A soft check: the task is in review either way; the agent hears what is not out yet.
-        const note =
-          status === "in_review" ? await runner.undelivered(run.id) : undefined;
-        return text(note === undefined ? said : `${said}\n\n${note}`);
+        return text(
+          await runner.report(run.id, {
+            summary: args.summary,
+            status: args.status ?? "in_review",
+            notify: args.notify,
+          }),
+        );
       } catch (error) {
         return failure(error);
       }
