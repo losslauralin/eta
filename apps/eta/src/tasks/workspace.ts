@@ -1,146 +1,123 @@
 /**
  * Where a task's executor works, made on the project's own machine.
  *
- * Both are one shell script run through the machine's transport, so the primary does it in its own
- * shell and a daemon does it over the link, with the same text. A task in `worktree` mode works in
- * a git worktree of the project's repository, on the branch `eta/task-<number>`, which starts at
- * the commit the project's checkout is on. The worktree lives outside the project's directory, in
- * the machine's own eta data (`<data dir>/worktrees/<project id>/task-<number>` on the primary,
- * `~/.eta/worktrees/...` on a daemon's machine): the project's `git status` stays clean, the path
- * is a function of the task (so a rerun finds its way back to the same files), and it
- * stays while the task is open, since it holds the work that is being reviewed; a finished,
- * archived or deleted task's clean worktree is removed (`removeWorktree`). A task in `local` mode works in the
- * project's directory itself.
+ * This is the thin seam: the names `apps/eta` has always called are kept, and every one of them
+ * is delegated to the `jj` kernel in `./jj/lifecycle.ts`, which is where the workspace, its
+ * change, and the `jj` commands live. A task in `worktree` mode works in a `jj` workspace of the
+ * project's repository (`eta-task-<number>`), placed in the machine's own eta data
+ * (`<data dir>/worktrees/<project id>/task-<number>` on the primary, `~/.eta/worktrees/...` on a
+ * daemon's machine): the project's own checkout is untouched, the path is a function of the task
+ * (so a rerun finds its way back to the same files), and it stays while the task is open, since it
+ * holds the work that is being reviewed; a finished, archived or deleted task's clean workspace is
+ * removed (`removeWorktree`). A task in `local` mode works in the project's directory itself.
  */
 import type { TaskWorkspaceMode } from "@eta/client-contracts";
 import type { SshTransport } from "@eta/ssh";
 import type { ConversationStore } from "../conversations/store";
 import type { MachineRecord, MachineStore } from "../machines/store";
 import type { ProjectStore } from "../projects/store";
+import type { JjUndelivered } from "./jj/prompts";
+import type { JjStore } from "./jj/store";
 import type { WorkspaceChoice } from "./tools";
-import process from "node:process";
-import { shellQuote } from "@eta/ssh";
+import {
+  jjUndelivered,
+  prepareJjWorkspace,
+  removeJjWorkspace,
+} from "./jj/lifecycle";
+import { isJjRepository } from "./jj/primitives";
 
-const TIMEOUT_MS = 60_000;
-
-/** The branch of a task's worktree. */
+/** The branch of a task's workspace when the kernel records no label of its own. */
 const branchOf = (number: number): string => `eta/task-${number}`;
 
-/** Whether a directory is inside a git work tree. A machine that cannot be asked says so. */
-async function isGitRepo(
-  transport: SshTransport,
-  path: string,
-): Promise<boolean> {
-  const result = await transport.run(
-    `cd ${shellQuote(path)} 2>/dev/null && git rev-parse --is-inside-work-tree >/dev/null 2>&1`,
-    { timeoutMs: 15_000 },
-  );
-  if (result.code === 127 || result.timedOut === true)
-    throw new Error(result.stderr.trim() || "the machine did not answer");
-  return result.code === 0;
-}
+/**
+ * The workspace name of a task, when nothing recorded it: the kernel names a workspace
+ * `eta-task-<number>`, and the workspace path ends in `task-<number>`.
+ */
+const workspaceNameOf = (path: string): string => {
+  const base =
+    path
+      .replace(/[\\/]+$/, "")
+      .split(/[\\/]/)
+      .pop() ?? "";
+  return base === "" ? path : `eta-${base.replace(/^eta-/, "")}`;
+};
 
 /**
- * Take a task's worktree away once the task is finished, archived or deleted. Only a clean one
- * goes: uncommitted work is left where it is, and the branch always stays (it holds the commits,
- * and a task brought back makes its worktree again from it). Says what it did.
+ * Take a task's workspace away once the task is finished, archived or deleted. Only a clean one
+ * goes: uncommitted work, and an integration workspace with anything above its megamerge, is kept
+ * where it is. Says what it did.
  */
 export async function removeWorktree(
   transport: SshTransport,
-  input: { projectPath: string; path: string },
+  input: {
+    projectPath: string;
+    path: string;
+    /** The machine the workspace is on: it scopes the repository lock. */
+    machineId: string;
+    /** The task the workspace belongs to; its recorded `jj` state says what kind it is. */
+    taskId?: string | undefined;
+    jjStore?: JjStore | undefined;
+  },
 ): Promise<"removed" | "kept" | "absent"> {
-  const script = [
-    `wt=${shellQuote(input.path)}`,
-    `[ -d "$wt" ] || { echo absent; exit 0; }`,
-    `cd ${shellQuote(input.projectPath)} 2>/dev/null || { echo absent; exit 0; }`,
-    `if [ -n "$(git -C "$wt" status --porcelain 2>/dev/null)" ]; then echo kept; exit 0; fi`,
-    `git worktree remove "$wt" >&2 || exit 5`,
-    `echo removed`,
-  ].join("\n");
-  const result = await transport.run(script, { timeoutMs: TIMEOUT_MS });
-  if (result.code !== 0)
-    throw new Error(
-      result.stderr.trim() ||
-        `could not remove the worktree (exit ${result.code})`,
-    );
-  const said = result.stdout.trim();
-  return said === "removed" || said === "kept" ? said : "absent";
-}
-
-/** What of a task's worktree the user cannot see yet: see `undelivered`. */
-export interface Undelivered {
-  /** The branch checked out, or null on a detached HEAD. */
-  branch: string | null;
-  /** How many paths `git status` lists, and the first few of them. */
-  changes: number;
-  changed: string[];
-  /** Commits on HEAD that no remote has; with no remote, that no other local branch has. */
-  unpushed: number;
-  /** Whether the repository has a remote at all. */
-  hasRemote: boolean;
+  const recorded =
+    input.taskId === undefined
+      ? undefined
+      : input.jjStore?.getTask(input.taskId);
+  const projectConfig =
+    recorded === undefined
+      ? undefined
+      : input.jjStore?.getProjectConfig(recorded.projectId, input.projectPath);
+  return await removeJjWorkspace(transport, {
+    machineId: input.machineId,
+    projectPath: input.projectPath,
+    workspacePath: input.path,
+    workspaceName: recorded?.workspaceName ?? workspaceNameOf(input.path),
+    kind: recorded?.kind ?? "track",
+    megamergeChangeId: recorded?.megamergeChangeId ?? null,
+    megamergeOwnedByTask: recorded?.megamergeOwnedByTask ?? false,
+    projectMegamergeChangeId: projectConfig?.megamergeChangeId ?? null,
+  });
 }
 
 /**
- * Whether a task's worktree holds work the user cannot see from outside it: uncommitted changes,
- * or commits no remote has. One cheap script through the machine's transport. Anything that goes
- * wrong (the machine is away, the path is gone, it is not a git work tree) is null: this only
- * informs, so it never fails anything.
+ * What of a task's workspace the user cannot see yet: see `undelivered`.
+ *
+ * `jj`'s own terms (`JjUndelivered`) with the label the task's workspace was made on. A `jj`
+ * workspace has no checked-out bookmark, so `branch` is the label the kernel recorded, or null.
+ */
+export interface Undelivered extends JjUndelivered {
+  branch: string | null;
+}
+
+/**
+ * Whether a task's workspace holds work the user cannot see from outside it: unsealed changes in
+ * `@`, or changes no remote contains (when the project requires a push). Anything that goes wrong
+ * (the machine is away, the path is gone, it is not a `jj` workspace) is null: this only informs,
+ * so it never fails anything.
  */
 export async function undelivered(
   transport: SshTransport,
   path: string,
 ): Promise<Undelivered | null> {
-  const script = [
-    `cd ${shellQuote(path)} 2>/dev/null || exit 3`,
-    `git rev-parse --is-inside-work-tree >/dev/null 2>&1 || exit 3`,
-    `branch=$(git symbolic-ref --short -q HEAD)`,
-    `if [ -n "$(git remote)" ]; then`,
-    `  remote=1`,
-    `  unpushed=$(git rev-list --count HEAD --not --remotes) || exit 4`,
-    `else`,
-    `  remote=0`,
-    // Without a remote, what only this branch has: the commits made on it.
-    `  unpushed=$(git rev-list --count HEAD --not $(git for-each-ref --format='%(refname)' refs/heads | grep -vxF "refs/heads/$branch")) || exit 4`,
-    `fi`,
-    `status=$(git status --porcelain) || exit 4`,
-    `printf '%s\\n%s\\n%s\\n%s\\n' "$branch" "$remote" "$unpushed" "$status"`,
-  ].join("\n");
   try {
-    const result = await transport.run(script, { timeoutMs: 15_000 });
-    if (result.code !== 0 || result.timedOut === true) return null;
-    const [branch = "", remote = "", unpushed = "", ...status] =
-      result.stdout.split("\n");
-    const count = Number(unpushed.trim());
-    if (!Number.isInteger(count)) return null;
-    // eta's own project memory (`.eta/MEMORY.md`, which the harness writes where the session
-    // works) is not the work.
-    const changed = status
-      .filter((line) => line.trim() !== "")
-      .map((line) => line.slice(3))
-      .filter((file) => !file.replace(/"/g, "").split("/").includes(".eta"));
-    return {
-      branch: branch.trim() === "" ? null : branch.trim(),
-      changes: changed.length,
-      changed: changed.slice(0, 5),
-      unpushed: count,
-      hasRemote: remote.trim() === "1",
-    };
+    const found = await jjUndelivered(transport, path);
+    return found === null ? null : { ...found, branch: null };
   } catch {
     return null;
   }
 }
 
 export interface Worktree {
-  /** The worktree's root: the path the task shows and the next run finds. */
+  /** The workspace's root: the path the task shows and the next run finds. */
   path: string;
-  /** Where the session works: the worktree's root, or the same subdirectory the project is in. */
+  /** Where the session works: the workspace's root, or the same subdirectory the project is in. */
   cwd: string;
   branch: string;
 }
 
 /**
- * Make the worktree of a task, or find the one an earlier run made. `root` is a shell word for the
- * eta data directory of the machine: `"$HOME/.eta"`, since that is where it always is.
+ * Make the workspace of a task, or find the one an earlier run made. `root` is an absolute path to
+ * the eta data directory of the machine the workspace is on: workspaces live under it.
  */
 export async function prepareWorktree(
   transport: SshTransport,
@@ -148,61 +125,42 @@ export async function prepareWorktree(
     projectPath: string;
     projectId: string;
     number: number;
+    /** The machine the workspace is on: it scopes the repository lock. */
+    machineId: string;
     root: string;
+    taskId: string;
+    title: string;
     /**
-     * The branch or commit the worktree starts at, as the task named it (`#N` already resolved
-     * to `eta/task-<N>`). Absent is the project checkout's HEAD, which is where a worktree has
-     * always started.
+     * The base the task named: `eta/task-<N>`, `megamerge[:<changeId>]`, a revset, or null for
+     * the project's own default base.
      */
     base?: string | null | undefined;
+    /** The tasks this one waits for; two or more make it an integration task. */
+    dependencyTaskIds?: readonly string[] | undefined;
+    jjStore?: JjStore | undefined;
   },
 ): Promise<Worktree> {
-  const branch = branchOf(input.number);
-  const base = input.base?.trim();
-  const script = [
-    `cd ${shellQuote(input.projectPath)} || { echo ${shellQuote(`no such directory: ${input.projectPath}`)} >&2; exit 2; }`,
-    `git rev-parse --is-inside-work-tree >/dev/null 2>&1 || { echo ${shellQuote(`${input.projectPath} is not a git repository, so its tasks can only run in local mode`)} >&2; exit 3; }`,
-    `prefix=$(git rev-parse --show-prefix)`,
-    `wt=${input.root}/worktrees/${shellQuote(input.projectId)}/task-${input.number}`,
-    `if [ ! -d "$wt" ]; then`,
-    `  mkdir -p "$(dirname "$wt")" || exit 4`,
-    `  if git show-ref --verify --quiet ${shellQuote(`refs/heads/${branch}`)}; then`,
-    `    git worktree add "$wt" ${shellQuote(branch)} >&2 || exit 5`,
-    `  else`,
-    // The path comes before the base: after `-b <branch> <path> <base>`, with the path last,
-    // git takes the path for a commit-ish ("invalid reference").
-    `    git worktree add -b ${shellQuote(branch)} "$wt"${base === undefined || base === "" ? "" : ` ${shellQuote(base)}`} >&2 || exit 5`,
-    `  fi`,
-    `fi`,
-    `printf '%s\\n%s' "$wt" "$prefix"`,
-  ].join("\n");
-  const result = await transport.run(script, { timeoutMs: TIMEOUT_MS });
-  if (result.code !== 0) {
-    throw new Error(
-      result.stderr.trim() ||
-        `could not make the worktree (exit ${result.code})`,
-    );
-  }
-  const [path = "", prefix = ""] = result.stdout.split("\n");
-  if (path === "") throw new Error("the worktree has no path");
-  const inside = prefix.replace(/\/$/, "");
-  // Git Bash reports drive paths with forward slashes. The primary's task rows and the Node
-  // process use native Windows separators; a daemon keeps its own POSIX form.
-  const nativePath =
-    transport.overSsh === false && process.platform === "win32"
-      ? path.replaceAll("/", "\\")
-      : path;
+  const prepared = await prepareJjWorkspace(transport, {
+    machineId: input.machineId,
+    projectId: input.projectId,
+    projectPath: input.projectPath,
+    root: input.root,
+    task: { id: input.taskId, number: input.number, title: input.title },
+    base: input.base ?? null,
+    dependencyTaskIds: input.dependencyTaskIds ?? [],
+    jjStore: input.jjStore,
+  });
   return {
-    path: nativePath,
-    cwd: inside === "" ? nativePath : `${nativePath}/${inside}`,
-    branch,
+    path: prepared.path,
+    cwd: prepared.cwd,
+    branch: prepared.branch ?? branchOf(input.number),
   };
 }
 
 /**
  * The workspace of a task proposed in a conversation: what the agent asked for, or, when it did
- * not say, a worktree for a project that is a git repository and the directory itself for one
- * that is not. A worktree in a project with no repository is refused, so the agent hears it when
+ * not say, a workspace for a project that is a `jj` repository and the directory itself for one
+ * that is not. A workspace in a project with no repository is refused, so the agent hears it when
  * it proposes the task and not when the run fails. A machine that cannot be asked (it is away)
  * does not keep a task from being proposed: the choice stands, and the run says what is wrong.
  */
@@ -225,16 +183,16 @@ export function workspaceChooser(deps: {
       project === undefined ? undefined : deps.machines.get(project.machineId);
     if (project === undefined || machine === undefined)
       throw new Error("this conversation's project is gone");
-    let git: boolean | undefined;
+    let repository: boolean | undefined;
     try {
-      git = await isGitRepo(deps.transport(machine), project.path);
+      repository = await isJjRepository(deps.transport(machine), project.path);
     } catch {
-      git = undefined;
+      repository = undefined;
     }
-    if (requested === "worktree" && git === false)
+    if (requested === "worktree" && repository === false)
       throw new Error(
-        `${project.path} is not a git repository, so the task can only run in local mode (the project directory)`,
+        `${project.path} is not a jj repository, so the task can only run in local mode (the project directory)`,
       );
-    return requested ?? (git === false ? "local" : "worktree");
+    return requested ?? (repository === false ? "local" : "worktree");
   };
 }
