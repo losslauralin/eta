@@ -97,6 +97,23 @@ describe("list", () => {
     expect(JSON.stringify(listing)).not.toContain("readme");
   });
 
+  it("marks a jj checkout, alone or beside git, as a repository", async () => {
+    const at = await home();
+    await dirs(at, [
+      "work/pure/.jj/repo",
+      "work/colocated/.git",
+      "work/colocated/.jj",
+      "work/plain",
+    ]);
+    const places = new Places({ home: at, os: hostOs, run: programs().run });
+    const listing = await places.list("~/work");
+    expect(listing.entries.map((e) => [e.name, e.git])).toEqual([
+      ["colocated", true],
+      ["plain", false],
+      ["pure", true],
+    ]);
+  });
+
   it("starts at the home, and says why it cannot list", async () => {
     const at = await home();
     await writeFile(join(at, "file"), "x");
@@ -224,6 +241,27 @@ describe("search", () => {
     const names = (await places.search("target")).matches.map((m) => m.name);
     expect(names).toEqual(["target-ok"]);
     expect(SEARCH_LIMITS.maxDepth).toBeLessThan(8);
+  });
+
+  it("lists jj checkouts as repositories, beside git or not, and never walks into .jj", async () => {
+    const at = await home();
+    await dirs(at, [
+      "work/pure/.jj/working_copy",
+      "work/colocated/.git",
+      "work/colocated/.jj",
+      "work/both/.jj/target-inside",
+    ]);
+    const places = new Places({ home: at, os: hostOs, run: programs().run });
+    const found = await places.search("");
+    expect(found.matches.map((m) => m.display)).toEqual([
+      hostDisplay("work/both"),
+      hostDisplay("work/colocated"),
+      hostDisplay("work/pure"),
+    ]);
+    // A colocated checkout is one repository, not two.
+    expect(found.matches.every((m) => m.git)).toBe(true);
+    // The `.jj` internals are tooling, not projects to finds.
+    expect((await places.search("target")).matches).toEqual([]);
   });
 
   it("puts repositories ahead of folders that match as well", async () => {
