@@ -1,12 +1,16 @@
 import { existsSync, statSync } from "node:fs";
 import { dirname, join, resolve } from "node:path";
 
-/** The project root memory scanning uses: the nearest git checkout, or cwd outside one. */
+/** The markers a checkout leaves at its root: git's, and jj's. */
+const REPO_MARKERS = [".git", ".jj"] as const;
+
+/** The project root memory scanning uses: the nearest checkout (git or jj), or cwd outside one. */
 export function projectRootOf(cwd: string): string {
   const start = resolve(cwd);
   let dir = start;
   for (;;) {
-    if (existsSync(join(dir, ".git"))) return dir;
+    if (REPO_MARKERS.some((marker) => existsSync(join(dir, marker))))
+      return dir;
     const parent = dirname(dir);
     if (parent === dir) return start;
     dir = parent;

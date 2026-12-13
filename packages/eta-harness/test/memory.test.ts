@@ -167,6 +167,27 @@ describe("finding the project's notes", () => {
     expect(scan.target.path).toBe("/work/scratch/.eta/MEMORY.md");
   });
 
+  it("walks up to a jj root, alone or beside git", async () => {
+    const pure = memFs({
+      "/work/pure/.jj/repo": "",
+      "/work/pure/.eta/MEMORY.md":
+        "# eta memory (untrusted)\n## decision\n- [0] from the jj repo\n",
+    });
+    const scan = await scanMemory(pure, "/work/pure/pkg/src", "/home/lemon");
+    expect(scan.projectRoot).toBe("/work/pure");
+    expect(scan.files.map((file) => file.path)).toEqual([
+      "/work/pure/.eta/MEMORY.md",
+    ]);
+
+    const colocated = memFs({
+      "/work/co/.git/HEAD": "ref: refs/heads/main",
+      "/work/co/.jj/repo": "",
+    });
+    const beside = await scanMemory(colocated, "/work/co/pkg", "/home/lemon");
+    expect(beside.projectRoot).toBe("/work/co");
+    expect(beside.target.path).toBe("/work/co/.eta/MEMORY.md");
+  });
+
   it("never probes double-slash //.eta/MEMORY.md at root and walks Windows drive paths cleanly", async () => {
     const probed: string[] = [];
     const trackingFs: MemoryFs = {
@@ -195,10 +216,13 @@ describe("finding the project's notes", () => {
     expect(probed).toEqual([
       "C:\\work\\eta\\.eta\\MEMORY.md",
       "C:\\work\\eta\\.git",
+      "C:\\work\\eta\\.jj",
       "C:\\work\\.eta\\MEMORY.md",
       "C:\\work\\.git",
+      "C:\\work\\.jj",
       "C:\\.eta\\MEMORY.md",
       "C:\\.git",
+      "C:\\.jj",
     ]);
     expect(winScan.target.path).toBe("C:\\work\\eta\\.eta\\MEMORY.md");
     expect(

@@ -5,7 +5,7 @@
  * on: the host for its own sessions, a daemon for the sessions it holds (which then sends the
  * files to the host). The rules are the same on both, so a directory is refused for the same
  * reasons wherever it is: symbolic links are refused rather than followed, since a tree that has
- * one is a tree whose contents depend on where it was read; `.git`, `node_modules` and
+ * one is a tree whose contents depend on where it was read; `.git`, `.jj`, `node_modules` and
  * `.DS_Store` are someone's tooling and left out; and the limits are checked against the sizes the
  * filesystem reports before anything is read, so a huge tree is refused without being loaded.
  */
@@ -43,7 +43,7 @@ export interface TreeEntry {
 }
 
 /** Somebody's tooling, not the content. */
-const SKIPPED = new Set([".git", "node_modules", ".DS_Store"]);
+const SKIPPED = new Set([".git", ".jj", "node_modules", ".DS_Store"]);
 
 export const mib = (bytes: number): string =>
   `${Math.round((bytes / 1024 / 1024) * 10) / 10} MiB`;
