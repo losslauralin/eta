@@ -16,6 +16,7 @@ import type { Inbox } from "../inbox/inbox";
 import type { RemoteSessionsRouter } from "../machines/remote-sessions";
 import type { ProjectStore } from "../projects/store";
 import type { TaskBoard } from "../tasks/board";
+import type { JjMegamergeDeps } from "../tasks/jj/tools";
 import type { TaskRecord, TaskStore } from "../tasks/store";
 import type { CaptainMemory } from "./memory";
 import type { CaptainService } from "./service";
@@ -45,6 +46,7 @@ import { agentHome } from "../agents/store";
 import { interactionId } from "../inbox/store";
 import { heldIn } from "../session-owner";
 import { ARCHIVED_RULE, archivedNote } from "../tasks/archived";
+import { jjMegamergeTool } from "../tasks/jj/tools";
 import { GroupConflictError } from "./propose-group";
 import { redactJson, redactText, redactValue } from "./redact";
 
@@ -66,6 +68,11 @@ export interface CaptainToolDeps {
     response: InboxResponse,
   ) => Promise<{ answered: boolean; interaction: unknown }>;
   dataDir: string;
+  /**
+   * The `jj` store, the projects it knows and the machines it reaches, for `jj_megamerge`. Absent,
+   * the tool is not offered.
+   */
+  jj?: JjMegamergeDeps | undefined;
 }
 
 const json = (value: unknown): string => redactJson(value);
@@ -1703,7 +1710,7 @@ export function captainSessionTools(
       },
     });
 
-    return [
+    const tools = [
       listAgents,
       readAgent,
       listConversations,
@@ -1745,6 +1752,12 @@ export function captainSessionTools(
       proposeRoutine,
       updateRoutine,
     ].map((tool) => toKernelTool(tool, () => undefined)) as KernelTool[];
+    // A megamerge is the project's: Captain manages it as an agent in a group does.
+    const withJj =
+      deps.jj === undefined
+        ? tools
+        : [...tools, toKernelTool(jjMegamergeTool(deps.jj), () => undefined)];
+    return withJj;
   };
 }
 

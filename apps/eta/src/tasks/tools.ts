@@ -832,6 +832,11 @@ function conversationTools(
     ...(deps.asks === undefined
       ? []
       : taskQuestionTools(deps.asks, who.agentId)),
+    // A megamerge is the project's, not a task's: the agent a user talks to in the group manages
+    // it, as the executor of a task does.
+    ...(deps.jj === undefined
+      ? []
+      : [toKernelTool(jjMegamergeTool(deps.jj), none)]),
   ] as KernelTool[];
 }
 
