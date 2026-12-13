@@ -1910,6 +1910,16 @@ export function createProduct(options: {
         router,
         answerInbox: answerCaptainInbox,
         dataDir,
+        jj: {
+          jjStore,
+          project: (projectId) => projects.get(projectId),
+          transport: (machineId) => {
+            const machine = machines.get(machineId);
+            if (machine === undefined)
+              throw new Error(`no machine with id ${machineId}`);
+            return transport(machine);
+          },
+        },
       }),
       /**
        * Captain may not have the task tools (see `captain/pin.ts`), and a session's pin
