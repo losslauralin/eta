@@ -94,6 +94,24 @@ describe("where skills live", () => {
     const root = await scratch();
     expect(gitRepoChain(join(root, "not-a-repo"))).toEqual([]);
   });
+
+  it("chains a jj checkout's root, with or without git beside it", async () => {
+    const root = await scratch();
+    const pure = join(root, "pure");
+    const inner = join(pure, "pkg");
+    await mkdir(join(inner, "src"), { recursive: true });
+    await mkdir(join(pure, ".jj", "repo"), { recursive: true });
+    expect(gitRepoChain(inner)).toEqual([pure]);
+    expect(discoverSkillDirs(inner, join(root, "home"))).toContain(
+      join(pure, ".agents", "skills"),
+    );
+
+    const colocated = join(root, "colocated");
+    await mkdir(join(colocated, ".git"), { recursive: true });
+    await mkdir(join(colocated, ".jj"), { recursive: true });
+    await mkdir(join(colocated, "src"), { recursive: true });
+    expect(gitRepoChain(join(colocated, "src"))).toEqual([colocated]);
+  });
 });
 
 describe("the catalog block", () => {

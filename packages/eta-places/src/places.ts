@@ -7,8 +7,8 @@
  *
  * Search is adapted from Paseo (`packages/server/src/utils/directory-suggestions.ts`, commit
  * `b24eab7`, Apache License 2.0; see `packages/client-contracts/src/places/LICENSE`): a walk of
- * the home with limits on depth, results and entries looked at, skipping `node_modules`, `.git`
- * and hidden directories unless the path was typed, with a short cache of what each directory
+ * the home with limits on depth, results and entries looked at, skipping `node_modules`, `.git`,
+ * `.jj` and hidden directories unless the path was typed, with a short cache of what each directory
  * holds, ranked with the shared `scorePathMatch`.
  */
 import type {
@@ -69,6 +69,7 @@ export const SEARCH_LIMITS = {
 export const SKIPPED_NAMES = new Set([
   "node_modules",
   ".git",
+  ".jj",
   "venv",
   ".venv",
   "__pycache__",
@@ -104,10 +105,13 @@ function skippedOn(os: string, name: string): boolean {
   return false;
 }
 
+/** The markers a checkout leaves at its root: git's, and jj's. */
+const REPO_MARKERS = new Set([".git", ".jj"]);
+
 /** The home's directories as a search walked them. */
 interface Walk {
   dirs: string[];
-  /** The directories that hold a `.git` directory. */
+  /** The directories that hold a `.git` or `.jj` directory. */
   repos: Set<string>;
   truncated: boolean;
 }
@@ -259,11 +263,13 @@ export class Places {
   }
 
   async #isRepo(path: string): Promise<boolean> {
-    return (
-      (await this.#fs
-        .stat(this.rules.join(path, ".git"))
-        .catch(() => undefined)) !== undefined
-    );
+    for (const marker of REPO_MARKERS) {
+      const at = await this.#fs
+        .stat(this.rules.join(path, marker))
+        .catch(() => undefined);
+      if (at !== undefined) return true;
+    }
+    return false;
   }
 
   async #drives(): Promise<string[]> {
@@ -517,11 +523,11 @@ export class Places {
 
   /** A name: a walk of the home, a level at a time, ranked like Paseo's: the name, then the path. */
   /**
-   * The home's directories, and which of them hold a `.git` directory. The walk is `fdir`'s:
-   * directories only, links not followed, no deeper than the limit, no more than the limit,
-   * stopped at the time budget; the names a search never goes into are left out before they are
-   * read, and a `.git` met there marks its parent a repository. Kept for a moment: the next
-   * keystroke searches the same walk.
+   * The home's directories, and which of them hold a `.git` or `.jj` directory. The walk is
+   * `fdir`'s: directories only, links not followed, no deeper than the limit, no more than the
+   * limit, stopped at the time budget; the names a search never goes into are left out before
+   * they are read, and a `.git` or `.jj` met there marks its parent a repository. Kept for a
+   * moment: the next keystroke searches the same walk.
    */
   async #walk(): Promise<Walk> {
     const home = this.rules.home;
@@ -538,7 +544,7 @@ export class Places {
       .withMaxFiles(SEARCH_LIMITS.maxScanned)
       .withAbortSignal(budget)
       .exclude((name, path) => {
-        if (name === ".git") repos.add(p.dirname(p.resolve(path)));
+        if (REPO_MARKERS.has(name)) repos.add(p.dirname(p.resolve(path)));
         return (
           this.#hidden({ name, kind: "directory" }) ||
           SKIPPED_NAMES.has(name) ||
