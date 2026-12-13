@@ -610,6 +610,78 @@ jjSuite(`the jj kernel (${jjVersion ?? "no jj"})`, () => {
     expect(store.getTask("t3")?.uncommittedWorkingCopy).toBe(true);
   });
 
+  it("takes a working copy that holds only eta's own memory for a clean one, and attaches the sealed commit", async () => {
+    const { repo } = await repoWithRemote();
+    const { store } = await openStore();
+    const root = await tempDir("eta-jj-data-");
+    const tool = jjMegamergeTool({
+      jjStore: store,
+      project: (id) =>
+        id === projectId ? { id: projectId, path: repo, machineId } : undefined,
+      transport: () => transport,
+    });
+    const configured = await tool.execute(
+      {
+        action: "configure",
+        projectId,
+        create: true,
+        autoAttachToMegamerge: true,
+      },
+      undefined as never,
+    );
+    expect(configured.isError, JSON.stringify(configured.content)).not.toBe(
+      true,
+    );
+    const megamergeId = store.getProjectConfig(projectId).megamergeChangeId!;
+
+    const prepared = await prepare({ repo, root, store, number: 5 });
+    const sealed = await commitFile(
+      prepared.path,
+      "feature.ts",
+      "export const feature = 1;\n",
+      "feat: sealed code",
+    );
+
+    // eta's memory writes where the session works, so jj snapshots it into `@` — which then holds
+    // nothing but `.eta/` paths. That is not the work, and `@-` is what the task produced.
+    await mkdir(join(prepared.path, ".eta", "memory", "topics"), {
+      recursive: true,
+    });
+    await writeFile(join(prepared.path, ".eta", "MEMORY.md"), "# memory\n");
+    await writeFile(
+      join(prepared.path, ".eta", "memory", "topics", "foo.md"),
+      "# foo\n",
+    );
+
+    const captured = await captureTaskRevision(transport, prepared.path);
+    expect(captured.workingCopy?.empty).toBe(false);
+    expect(captured.workingCopy?.changeId).not.toBe(sealed.changeId);
+    expect(await listChangedFiles(transport, prepared.path)).toEqual([]);
+    expect(captured.uncommittedWorkingCopy).toBe(false);
+    expect(captured.head?.changeId).toBe(sealed.changeId);
+    expect(captured.head?.commitId).toBe(sealed.commitId);
+
+    const settled = await settleJjTaskOnReview({
+      transport,
+      jjStore: store,
+      taskId: "t5",
+    });
+    expect(settled.attached).toBe(true);
+    expect(settled.revision.uncommittedWorkingCopy).toBe(false);
+    expect(settled.state).toMatchObject({
+      headChangeId: sealed.changeId,
+      headCommitId: sealed.commitId,
+      uncommittedWorkingCopy: false,
+      megamergeChangeId: megamergeId,
+    });
+    expect(settled.note).toBeUndefined();
+    // The persistent megamerge carries the sealed commit, never the working copy above it.
+    expect(await megamergeParents(transport, repo, megamergeId)).toEqual([
+      sealed.changeId,
+    ]);
+    expect(settled.revision.workingCopy?.changeId).not.toBe(sealed.changeId);
+  });
+
   it("makes an integration workspace above a private megamerge and audits what leaks above it", async () => {
     const repo = await jjRepo();
     await commitFile(repo, "README.md", "base\n", "base");
