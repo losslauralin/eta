@@ -152,17 +152,20 @@ function executor(
   };
 }
 
-const git = (cwd: string, ...args: string[]): string =>
-  execFileSync(
-    "git",
-    ["-c", "user.email=t@example.com", "-c", "user.name=t", ...args],
-    { cwd, encoding: "utf8" },
-  ).trim();
+const jj = (cwd: string, ...args: string[]): string =>
+  execFileSync("jj", ["--no-pager", "--color=never", ...args], {
+    cwd,
+    encoding: "utf8",
+    stdio: ["ignore", "pipe", "ignore"],
+  }).trim();
 
+/** A directory that is a jj repository (colocated) with one commit. */
 async function repo(): Promise<string> {
   const dir = await tempDir("eta-repo-");
-  git(dir, "init", "-q", "-b", "main");
-  git(dir, "commit", "-q", "--allow-empty", "-m", "init");
+  jj(dir, "git", "init", "--colocate", ".");
+  jj(dir, "config", "set", "--repo", "user.name", "t");
+  jj(dir, "config", "set", "--repo", "user.email", "t@example.com");
+  jj(dir, "commit", "-m", "init");
   return dir;
 }
 

@@ -31,6 +31,7 @@ import type { AgentStore } from "../agents/store";
 import type { SessionHooks } from "../session-hooks";
 import type { TaskAsks } from "./asks";
 import type { TaskBoard } from "./board";
+import type { JjMegamergeDeps } from "./jj/tools";
 import type { ParkOutcome, TaskRunner } from "./runner";
 import type { RunRecord } from "./runs";
 import type { TaskRecord } from "./store";
@@ -50,6 +51,7 @@ import { resolveNamed } from "../conversations/routing";
 import { taskOf } from "../session-owner";
 import { ARCHIVED_RULE, archivedNote, archivedSaid } from "./archived";
 import { GROUP_WAKE_BUDGET } from "./group-wake";
+import { jjMegamergeTool } from "./jj/tools";
 import { executorOf } from "./store";
 
 /** A failure the model can act on, from anything the board refused. */
@@ -181,6 +183,11 @@ export interface TaskToolDeps {
   workspaceFor: WorkspaceChoice;
   /** Describe a linked group only when this agent is still a member. */
   groupInfo: (conversationId: string, agentId: string) => string;
+  /**
+   * The `jj` store, the projects it knows and the machines it reaches, for the `jj_megamerge`
+   * tool. Absent, the tool is not registered.
+   */
+  jj?: JjMegamergeDeps | undefined;
   captain?: {
     isCaptain: (agentId: string) => boolean;
   };
@@ -222,9 +229,9 @@ const workspaceParameter = Type.Optional(
     TASK_WORKSPACE_MODES.map((mode) => Type.Literal(mode)),
     {
       description:
-        "Where the executor works: `worktree` (a git worktree of the project on its own branch, " +
-        "kept after the run; the default for a git project) or `local` (the project directory " +
-        "itself; the only choice when the project is not a git repository)",
+        "Where the executor works: `worktree` (an isolated jj workspace of the project, kept " +
+        "after the run; the default for a jj repository) or `local` (the project directory " +
+        "itself; the only choice when the project is not a jj repository)",
     },
   ),
 );
@@ -457,7 +464,7 @@ function reading(deps: TaskToolDeps) {
         const timeline = board.activity(task.id).map(entry).join("\n");
         const where =
           task.workspace.mode === "worktree"
-            ? `a git worktree${task.workspace.path === null ? "" : ` at ${task.workspace.path}`} on branch eta/task-${task.number}`
+            ? `an isolated jj workspace${task.workspace.path === null ? "" : ` at ${task.workspace.path}`}${task.workspace.branch === null ? "" : ` (${task.workspace.branch})`}`
             : "the project directory";
         const runs = task.runs
           .map(
@@ -604,7 +611,7 @@ function conversationTools(
             ? nameOf(row.data.assignee)
             : assignee;
         return text(
-          `Drafted "${args.title}" for the user to confirm${later ? "; once confirmed it waits in the backlog until the user starts it, and" : ";"} it will run in ${workspace === "worktree" ? "a git worktree" : "the project directory"}${base === undefined ? "" : ` based on ${base}`}${resolvedAssignee === undefined ? "" : `, executed by ${resolvedAssignee}`}.`,
+          `Drafted "${args.title}" for the user to confirm${later ? "; once confirmed it waits in the backlog until the user starts it, and" : ";"} it will run in ${workspace === "worktree" ? "an isolated jj workspace" : "the project directory"}${base === undefined ? "" : ` based on ${base}`}${resolvedAssignee === undefined ? "" : `, executed by ${resolvedAssignee}`}.`,
           { messageId: row.id },
         );
       } catch (error) {
@@ -1316,6 +1323,9 @@ function runTools(
     toKernelTool(askGroup, none),
     toKernelTool(finish, none),
     ...(runner.waits() ? [toKernelTool(wait, none)] : []),
+    ...(deps.jj === undefined
+      ? []
+      : [toKernelTool(jjMegamergeTool(deps.jj), none)]),
   ] as KernelTool[];
 }
 

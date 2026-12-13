@@ -180,6 +180,7 @@ import { TaskAsks } from "./tasks/asks";
 import { TaskBoard } from "./tasks/board";
 import { TaskCards } from "./tasks/cards";
 import { TaskDraftExpirer } from "./tasks/draft-timeout";
+import { JjStore } from "./tasks/jj/store";
 import { tasksPlugin } from "./tasks/plugin";
 import { TaskRunner } from "./tasks/runner";
 import { TaskRunStore } from "./tasks/runs";
@@ -646,6 +647,11 @@ export function createProduct(options: {
   // conversation it is held in, or the one its task came from (`session-owner.ts`).
   const taskRows = new TaskStore(db);
   const runRows = new TaskRunStore(db);
+  // The `jj` state of task and project workspaces (`tasks/jj/store.ts`): its two tables are made
+  // with `CREATE TABLE IF NOT EXISTS` on this connection, so nothing in `migrations/` changes, and
+  // the rows whose task or project is gone are swept now.
+  const jjStore = new JjStore(db);
+  jjStore.sweepOrphans();
   const taskOfRun = (runId: string) => runRows.get(runId)?.taskId;
   // What each task's runs used, in tokens: counted from the model layer (eta's own loop) or from a
   // run's transcript (an external runtime), and filled in once for the runs from before.
@@ -1475,6 +1481,7 @@ export function createProduct(options: {
     engine,
     attachments,
     transport,
+    jjStore,
     dataDir,
     hooks: runHooks,
     changed: (touched) => changed(touched),
@@ -1959,6 +1966,16 @@ export function createProduct(options: {
         },
         captain: {
           isCaptain: (agentId) => captain.identity()?.agentId === agentId,
+        },
+        jj: {
+          jjStore,
+          project: (projectId) => projects.get(projectId),
+          transport: (machineId) => {
+            const machine = machines.get(machineId);
+            if (machine === undefined)
+              throw new Error(`no machine with id ${machineId}`);
+            return transport(machine);
+          },
         },
       }),
     },
