@@ -457,7 +457,9 @@ const undeliveredOf = async (
     kind: "track",
     hasConflict:
       revision.status.hasConflict || revision.workingCopy?.conflict === true,
-    uncommitted: revision.uncommittedWorkingCopy,
+    // eta's own files are not the work: `listChangedFiles` leaves `.eta/` out, and a change that
+    // holds nothing else is not something the executor has to seal (`removeJjWorkspace` agrees).
+    uncommitted: revision.uncommittedWorkingCopy && changed.length > 0,
     changes: changed.length,
     changed,
     hasRemote,
@@ -467,6 +469,28 @@ const undeliveredOf = async (
   };
 };
 
+/**
+ * What a workspace still holds that the user cannot see, for a caller that has no task state at
+ * hand (`finish_task` goes through `settleJjTaskOnReview`, which knows more). Null when the path is
+ * not a `jj` workspace at all.
+ */
+export async function jjUndelivered(
+  transport: SshTransport,
+  workspacePath: string,
+  config?: JjProjectConfig | undefined,
+): Promise<JjUndelivered | null> {
+  if (!(await isJjRepository(transport, workspacePath))) return null;
+  const revision = await captureTaskRevision(transport, workspacePath);
+  return await undeliveredOf(
+    transport,
+    workspacePath,
+    revision,
+    config,
+    undefined,
+  );
+}
+
+/** What `finish_task` adds when the workspace still holds work the user cannot see. */
 async function remoteFactsOf(
   transport: SshTransport,
   cwd: string,

@@ -66,16 +66,32 @@ describe("projects.files", () => {
     ]);
   });
 
-  it("in a git checkout is what git knows: tracked and not ignored", async () => {
-    const dir = await tempDir("eta-files-git-");
+  it("in a jj checkout is what jj knows, even when the repository is colocated", async () => {
+    const dir = await tempDir("eta-files-jj-");
     await touch(dir, "a.ts", "ignored.log", "keep/b.ts", "node_modules/x/y.js");
     await writeFile(join(dir, ".gitignore"), "*.log\nnode_modules\n");
-    const init = Bun.spawnSync(["git", "init", "-q"], { cwd: dir });
+    // Colocated: `.git` is there too, and it is `jj file list` that decides, not `git ls-files`.
+    const init = Bun.spawnSync(["jj", "git", "init", "--colocate", "."], {
+      cwd: dir,
+    });
     expect(init.exitCode).toBe(0);
     const w = await world();
     const project = await w.project({ path: dir });
     const { files } = await listed(w, project.id);
     expect(files).toEqual([".gitignore", "a.ts", "keep/b.ts"]);
+  });
+
+  it("lists a subdirectory of a jj repository, and only what is under it", async () => {
+    const dir = await tempDir("eta-files-jj-sub-");
+    await touch(dir, "app/main.ts", "app/lib/x.ts", "outside.txt");
+    const init = Bun.spawnSync(["jj", "git", "init", "--colocate", "."], {
+      cwd: dir,
+    });
+    expect(init.exitCode).toBe(0);
+    const w = await world();
+    const project = await w.project({ path: join(dir, "app") });
+    const { files } = await listed(w, project.id);
+    expect(files).toEqual(["main.ts", "lib/x.ts"]);
   });
 
   it("caps the list and says it was cut", async () => {
