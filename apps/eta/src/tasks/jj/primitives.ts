@@ -90,11 +90,14 @@ export interface JjTaskRevision {
   status: JjStatus;
   workingCopy: JjRevision | null;
   parent: JjRevision | null;
-  /** Newest non-empty change reachable from `@`: the task's produced revision. */
+  /** Newest change reachable from `@` that holds work: the task's produced revision. */
   head: JjRevision | null;
   /** The changes the produced revision descends from. */
   headParentChangeIds: string[];
-  /** The worker left non-empty edits in `@` instead of sealing them with `jj commit`/`jj squash`. */
+  /**
+   * The worker left edits in `@` instead of sealing them with `jj commit`/`jj squash`. eta's own
+   * files (`.eta/`) do not count: a `@` holding only those is a clean one.
+   */
   uncommittedWorkingCopy: boolean;
 }
 
@@ -917,14 +920,25 @@ export async function captureTaskRevision(
   const status = await inspectStatus(transport, workspaceDir, options);
   const [current] = await readRevisions(transport, workspaceDir, "@", options);
   const [parent] = await readRevisions(transport, workspaceDir, "@-", options);
+  // A worker that follows the native flow (`jj commit` or `jj squash`) leaves `@` empty, so the
+  // paths `@` changes are what say whether the edits were sealed. eta's own project memory is the
+  // exception: the harness writes `.eta/` where the session works, jj snapshots it into `@`, and
+  // `listChangedFiles` leaves it out because it is not the work — a `@` holding nothing else is a
+  // clean one, and treating it as the task's head would attach memory files to the megamerge.
+  const changed =
+    current === undefined || current.empty
+      ? []
+      : await listChangedFiles(transport, workspaceDir, options);
+  const uncommittedWorkingCopy = changed.length > 0;
   let head: JjRevision | null = null;
-  if (current !== undefined && !current.empty) head = current;
+  if (uncommittedWorkingCopy) head = current ?? null;
   else if (parent !== undefined && !parent.empty) head = parent;
   else {
+    // `@` itself may be non-empty with nothing but `.eta/` in it, so the fallback starts below it.
     const [latest] = await readRevisions(
       transport,
       workspaceDir,
-      "latest(ancestors(@) & ~empty(), 1)",
+      "latest(ancestors(@-) & ~empty(), 1)",
       options,
     );
     head = latest ?? null;
@@ -935,9 +949,7 @@ export async function captureTaskRevision(
     parent: parent ?? null,
     head,
     headParentChangeIds: head?.parentChangeIds ?? [],
-    // A worker that follows the native flow (`jj commit` or `jj squash`) leaves `@` empty, so a
-    // non-empty `@` means the edits were never sealed into `@-`.
-    uncommittedWorkingCopy: current !== undefined && !current.empty,
+    uncommittedWorkingCopy,
   };
 }
 
