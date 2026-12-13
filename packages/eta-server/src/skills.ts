@@ -7,7 +7,7 @@
  *
  * ```
  * <cwd>/.agents/skills            and every directory up the tree
- * <git root>/.agents/skills       and every submodule root, recursively
+ * <checkout root>/.agents/skills  git or jj, and every submodule root, recursively
  * ~/.agents/skills                the user's own, everywhere
  * ```
  *
@@ -17,8 +17,8 @@
  * Two rules about the walk:
  *
  * - **Dedupe by directory.** Walking up from `/a/b/c` adds `/a/b/c/.agents/skills`,
- *   `/a/b/.agents/skills`, `/a/.agents/skills`, `/.agents/skills`; the git root and the home
- *   directory are usually already in that list, and a directory visited twice would load its
+ *   `/a/b/.agents/skills`, `/a/.agents/skills`, `/.agents/skills`; the checkout root and the
+ *   home directory are usually already in that list, and a directory visited twice would load its
  *   skills twice.
  * - **Submodules are roots too.** A repo that vendors another repo has two places a skill can
  *   live, and a session working inside one of them should see both.
@@ -55,13 +55,13 @@ export function discoverSkillDirs(cwd: string, home: string): string[] {
   return [...dirs];
 }
 
-/** The git repository containing `cwd`, plus every (recursively nested) submodule root. */
+/** The repository containing `cwd` (git's or jj's), plus every (recursively nested) submodule root. */
 export function gitRepoChain(cwd: string): string[] {
   let dir = resolve(cwd);
   const fsRoot = parse(dir).root;
   let repo: string | undefined;
   for (;;) {
-    if (existsSync(join(dir, ".git"))) {
+    if (existsSync(join(dir, ".git")) || existsSync(join(dir, ".jj"))) {
       repo = dir;
       break;
     }

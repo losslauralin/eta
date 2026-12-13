@@ -347,13 +347,13 @@ export function renderLayeredMemoryBlock(
   };
 }
 
-/** Git-aware upward walk from cwd; outermost project first. */
+/** Checkout-aware upward walk from cwd; outermost project first. */
 export interface MemoryScan {
   /** Note files this session reads, outermost first. */
   files: MemoryFile[];
   /** Where a new note goes: the nearest existing file, else the project's own. */
   target: MemoryFile;
-  /** Directory owning the project's notes (git root, or cwd outside a checkout). */
+  /** Directory owning the project's notes (git or jj root, or cwd outside a checkout). */
   projectRoot: string;
 }
 
@@ -368,7 +368,10 @@ export async function scanMemory(
   for (;;) {
     const candidate = joinChild(dir, ".eta", MEMORY_FILE);
     if ((await fs.mtime(candidate)) !== undefined) paths.unshift(candidate);
-    if ((await fs.mtime(joinChild(dir, ".git"))) !== undefined) {
+    if (
+      (await fs.mtime(joinChild(dir, ".git"))) !== undefined ||
+      (await fs.mtime(joinChild(dir, ".jj"))) !== undefined
+    ) {
       projectRoot = dir;
       break;
     }

@@ -47,6 +47,27 @@ describe("the project root", () => {
     const root = await scratch();
     expect(projectRootOf(root)).toBe(root);
   });
+
+  it("uses the nearest jj checkout when git has nothing beside it", async () => {
+    const root = await scratch();
+    const outer = join(root, "outer");
+    const repo = join(outer, "repo");
+    const cwd = join(repo, "packages", "eta", "src");
+    await mkdir(join(outer, ".jj"), { recursive: true });
+    await mkdir(join(repo, ".jj", "repo"), { recursive: true });
+    await mkdir(cwd, { recursive: true });
+    expect(projectRootOf(cwd)).toBe(repo);
+  });
+
+  it("recognizes a colocated checkout, with git and jj at the same root", async () => {
+    const root = await scratch();
+    const repo = join(root, "repo");
+    const cwd = join(repo, "src");
+    await mkdir(join(repo, ".git"), { recursive: true });
+    await mkdir(join(repo, ".jj", "repo"), { recursive: true });
+    await mkdir(cwd, { recursive: true });
+    expect(projectRootOf(cwd)).toBe(repo);
+  });
 });
 
 describe("agents.md", () => {
