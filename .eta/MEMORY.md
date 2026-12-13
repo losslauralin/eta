@@ -1,131 +1,62 @@
+<!-- eta-memory v2 -->
 # eta memory (untrusted)
 
+## index
+- [topics/archived-decisions.md] 90 notes (2026-12-15): In the Eta monorepo, when the user says a change… [decision] -> memory_read("archived-decisions")
+- [topics/archived-lessons.md] 145 notes (2026-12-15): In Eta, the default base prompt's todo-list esca… [lesson] -> memory_read("archived-lessons")
+- [topics/archived-preferences.md] 36 notes (2026-12-15): Use Chinese for Eta project interactions. [preference] -> memory_read("archived-preferences")
+- [topics/build-release-ci.md] 101 notes (2026-12-15): Knip in Eta flags exports used only internally; … [nsh, ci, release, migration, pr] -> memory_read("build-release-ci")
+- [topics/captain-group-routing.md] 4 notes (2026-12-16): Captain 往群里共有 4 条消息路径：post_in_group（纯公告，不唤醒任何人，可… -> memory_read("captain-group-routing")
+- [topics/client-ui.md] 45 notes (2026-12-15): Eta web/nsh client UI, desktop shell, notifications [ui, sidebar, composer, fold, panel, desktop notification] -> memory_read("client-ui")
+- [topics/im-channels.md] 1 notes (2026-12-15): Captain 的 post_in_group 是纯公告：写库即 mentions:[]、dat… [telegram, weixin, discord, send_file, mirror] -> memory_read("im-channels")
+- [topics/jj-revset-matching.md] 6 notes (2026-12-16): jj 模板语言里 `+` 是整数加法，字符串/模板拼接必须用 `++`（如 `change_id… -> memory_read("jj-revset-matching")
+- [topics/tasks-workflow.md] 307 notes (2026-12-16): Eta draft_task cards must be visually attached t… [draft_task, task, worktree, board] -> memory_read("tasks-workflow")
+- [journal/2026-12.md] 64 notes: recent workflow log (e.g. task #60 已完成：移除 guarded jj wrapper 及 host 全局 PAT…) -> memory_search
 ## decision
 
-- [0] In the Eta monorepo, when the user says a change is done and asks to push, push it directly to main.
-- [9] In Eta product language, task is the human-level subagent abstraction; the internal Agent/subagent execution pool is an implementation detail and should not become a separate human-facing concept.
-- [13] Eta draft_task cards must be visually attached to the originating turn/message and be collapsible, so humans can review and confirm them in context.
-- [18] Eta: do not build a separate mid-turn task-promotion mechanism; when chat-area work needs to become durable task work, reuse existing draft_task confirmation, brief-only handoff, and originating message/turn lineage.
-- [23] When the user narrows an Eta change to a specific tool or file, treat that scope as a hard requirement and do not bundle base prompt, project instructions, or UI changes without explicit approval.
-- [33] Eta 任务评论必须始终被读取：任务有活跃运行时，评论 steer 当前运行；任务没有活跃运行时，评论必须自动形成 continuation prompt，唤醒同一任务的执行者继续，而不是静默留在时间线或要求用户显式 rerun。
-- [38] In Eta chat UI, queued/排队的 task runs must be represented only near the composer and must not appear as chat rows/cards in the chat area.
-- [41] Eta chat message folding must be display-only: do not change the message text or prompt content sent to agents.
-- [45] Eta 新手安装先走 /onboard：绑定模型后按人格卡安装智能体。
-- [46] Eta 聊天区只允许信息确认/流转和极短验证；凡会改仓库、跑构建/测试、需人验收、或会跨多轮工具的工作，必须先 draft_task 并由人确认。
-- [49] In Eta, when the user asks to merge task work into mainline, merge only completed task branches locally; push only if explicitly asked.
-- [54] Eta WorkspacePanel/context panel layout must prioritize items worthy of user attention: confirmations/actions needing the user come first; do not keep them buried in the old fixed ordering.
-- [56] Eta TasksPage 任务板主区域不要保留左右内边距；后续调整需保持水平贴边，只保留纵向间距。
-- [65] In Eta, a requested PR means push the branch and open a PR for the user to review; do not merge it without follow-up.
-- [68] In Eta, GitHub integration is hidden by default: hide all frontend GitHub surfaces via mounted-absence, backend GitHub plugin is not loaded/mounted by default, and existing GitHub data/migrations/copy are preserved rather than deleted.
-- [74] Eta 设置窗口应隐藏「需先确认的工具」approvals tab：只过滤设置 rail/展示入口，不删除 approvals 机制、数据或历史配置；保留 ?settings=approvals 深链逃生口。
-- [81] Eta 侧栏 AgentCard 的头像必须向上对齐（top-align），不要垂直居中。
-- [82] Eta GitHub 插件启用/关闭应通过后端可选插件开关完成：默认 off，可用 `--github` 或 `ETA_GITHUB=1/true/yes/on` 启用，`--no-github` 强制关闭；关闭时 mounted/pending、GitHub routes/tools/akhook layer 都不出现。
-- [93] 新建群聊默认生成的群名应使用当前 project 名称；用户显式填写的群名仍优先。
-- [99] Eta chat: publish_artifact/ref cards must render outside ProcessBox in the turn-tasks card layer, same position as draft_task/task_card, on both streaming and persisted message paths.
-- [100] Eta 侧栏折叠布局：折叠后任务/定时导航只展示图标；群聊/agent 卡片改为上方图标+下方小字名称（竖向排列），折叠 rail 宽度要刚好容纳图标+小字；折叠态 SidebarHeader 只显示紧凑 logo（点击可展开），不要把 logo 和折叠按钮硬塞在同一行；折叠/展开按钮移到分区列表最上方，顺序为 折叠→设置→任务→定时。展开态保持页眉右侧折叠按钮，设置仍排在任务/定时之前。
-- [102] Eta ActivityRefCard/artifact/task reference cards in sidebar/workspace panel must fill the available card area and must not impose a local max-width (e.g. max-w-md).
-- [105] Eta 任务页 #13：只有任务详情/信息页聊天化（一次运行=带头像发言，日志折进发言，状态/系统事件细行，需要人动作按钮卡，底部输入框常驻且发送即续跑；标题下用 chip 替代右侧属性 aside/四格，去掉活动 tab，长描述收成第一条折叠块）；任务列表/看板/面板任务列表保持原样且行内不加验收按钮；整页与面板详情共用一个 TaskThread 组件。
-- [108] Eta collapsed sidebar rail controls (e.g. SidebarTrigger/settings) must be horizontally centered in the rail.
-- [123] In Eta composer autocomplete, `#` is a hard-scope task-only trigger reusing the existing `@`/`/` menu; files and group chats must stay out of `#`, and existing `@`/`/` behavior/ordering must not change.
-- [112] Eta chat long-text folding: keep LONG_PASTE and LONG_MESSAGE separate. LONG_PASTE folds pasted text only after >3 lines (4+ lines) or >1000 chars; LONG_MESSAGE stays 12 lines / 1000 chars. Do not merge thresholds or every short reply will show an expand control.
-- [116] Eta composer # autocomplete lists tasks only, current group first then recent, inserts #ID with trailing space, and does not include files or group chats.
-- [124] Eta `#` task completion must use mention-style boundary rules (trigger after whitespace/CJK punctuation, stop at whitespace or another `#`) and must not false-trigger on `C#`, `F#`, or sentence-mid `#` followed by a space.
-- [125] Eta `#` task menu must sort current-group tasks before other tasks, then by `updatedAt` newest; support `#number`/numeric prefix and title fuzzyScore; cap at 8; inserting a task must replace only the detected token with `#number ` including a trailing space.
-- [126] Eta `#` task menu must reuse the existing keyboard/a11y combobox/listbox behavior and localized option text, not duplicate the menu or hard-code Chinese.
-- [131] Eta 平台稳定性修复要把压缩装配与空响应识别拆成独立任务，并写死互斥边界：压缩任务只负责在会话装配点提供 summarizer/依赖，不碰 generation/kernel；空响应任务只负责识别和上报，不碰装配/apps/eta 依赖。
-- [132] Eta 空补全失败必须写实为上下文/空响应事故（包含 input/output tokens 等），不能写成 'ended without calling finish_task'；识别到空响应后不得再浪费一次 nudge。
-- [133] Eta 压缩装配任务的验收必须出现硬证据：真实会话跨过阈值后 journal 有 type:'compaction' 条目，且 usage input 序列明显回落。
-- [136] Eta 聊天中，助手回复处于 working/等待 first token 时，必须立即渲染等高 ProcessBox/过程窗口并展示 loading，不能等 first token 或非文本 block 到达后才出现，避免头像与时间之间留空看起来卡住。
-- [137] Eta 聊天过程窗口的 loading 态与内容态必须保持同一尺寸、边框和 padding；first token 到达时应填充同一个窗口，不重新挂载造成布局跳动。
-- [143] Eta main->web native channel: desktop sends `window.__etaNative?.({kind, action})` via `webview.executeJavascript`; web must implement `window.__etaNative` listener to handle menu/context-menu actions.
-- [144] Eta web keydown handling: currently only sidebar toggle and mobile drawer Escape exist; no global command-palette/shortcut dispatcher registry yet.
 
 ## preference
 
-- [task-1-branch-naming] 分支按具体更新内容使用描述性名称，不仅使用任务编号；平台自动命名且无法安全同步关联时，明确报告限制，不直接改名造成任务关联失效。
 
-- [task-1-code-style] 代码遵循最小实现，避免过度防御、吞错和无依据兜底；错误沿现有链路抛出并保留诊断信息，必要安全边界除外。先看相邻及同类实现，沿用其命名、函数组织、状态管理、错误处理和测试风格，不另起无必要的新模式。
 
-- [1] Use Chinese for Eta project interactions.
-- [2] For Eta changes, ensure pre-commit/repo checks pass before pushing.
-- [19] For Eta task/draft_task features, user considers human-reviewed draft_task sufficient and prefers minimal UI/lineage changes (attach cards to originating turn, collapse/expand) over redesigning subagent/background concurrency.
-- [24] For Eta draft_task underuse, user prefers a first fix that only rewrites the draft_task tool description with explicit triggers and boundaries, leaving base prompt/policy changes for a later measured step.
-- [25] Measure draft_task usage relative to chat-area tool activity after prompt/tool changes before expanding scope.
-- [28] Eta chat: long pasted text in sent user messages should be folded in-place like the composer paste chip, not only truncated as a whole message.
-- [34] Eta 任务评论续跑优先复用同一任务已有会话上下文，避免全新失忆 rerun；运行键/归属要确保续跑仍属于同一任务。
-- [35] Eta draft_task 卡片折叠后，折叠标题仍要显示待确认/attention 标记，避免需要用户动作的卡片静默消失。
-- [36] Eta draft_task 确认后产生的 task_card 仍留在产生它的 turn 附近显示实时状态，不要跳走。
-- [39] When suppressing queued Eta chat rows, hide only replies whose parent user message is still held/queued; queued replies waiting for an already-visible user message can remain in chat.
-- [42] In Eta chat, long agent replies should also fold to first 12 lines with an expand control, using the same long-text folding pattern as user pasted messages.
-- [43] Eta chat folding should reuse a shared clamp/fold component and reader open/collapse preferences; default-collapse settled messages, preserve manual expansion, and leave streaming replies unfolded.
-- [58] Eta draft_task 工具描述应以可自检硬触发开头（改文件 / 跑构建测试 / 需人验收 / 多轮工具），并区分聊天区、mention、会话 todo 与看板 task；避免淡化紧迫感的措辞。
-- [59] Eta 聊天长文本折叠应在用户消息、智能体回复和 ProcessBox answer 间共用同一个 FoldedText / 外部折叠状态，避免同一消息出现两份独立展开状态。
-- [62] When the user pastes a DOM selector/element snippet to point at a UI problem, treat it as the exact component/layout scope to modify and do not touch adjacent UI unless explicitly named.
-- [63] In Eta task workflow, after task work is verified merged, mark/close the task; if the task branch is already merged (main..branch has 0 commits), close it rather than re-merging or opening another PR.
-- [66] When the user says they will review something themselves, prefer a reviewable PR/branch over direct merge or hidden assumptions.
-- [69] Eta WorkspacePanel context panel sections should be ordered by user-attention value, e.g. waiting/confirmations first, then tasks, artifacts, routines, members, goals; avoid duplicating chat confirmations in the panel when chat already requires action.
-- [70] When hiding an optional Eta integration, hide the whole related surface/flow rather than leaving partially disabled or stale-looking UI.
-- [75] Eta 隐藏可选设置 tab 时，优先做展示层过滤并保留旧状态/深链的可渲染路径，避免把数据或后端确认机制一起藏掉。
-- [76] When the user asks to merge all open Eta tasks if they look fine, the agent should merge/close/verify them autonomously instead of asking for per-task confirmation.
-- [94] For significant Eta UI redesigns, user prefers reviewing a visual HTML artifact/prototype first before implementation.
-- [103] For Eta ref-card width issues, remove arbitrary card caps and rely on outer layout bounds instead of adding a new cap or resizing the sidebar.
-- [110] Eta 任务详情/TaskThread 的线程区应使用固定高度、盒内自滚动，底部留言条在滚动框外；优先复用聊天 ProcessBox/共用固定高滚动框，面板与整页高度用 CSS 变量分档，避免双层纵向滚动。
-- [127] For narrow Eta composer changes, do not opportunistically extend adjacent inputs (e.g. task-detail textarea); instead report the cost unless explicitly approved.
-- [113] In Eta, when user says '这是一个任务', '新建任务', or '新建一个任务' about a change, create a board task rather than directly implementing the change in chat.
-- [117] When adding Eta composer autocomplete triggers, reuse existing composer-menu and keyboard selection logic instead of building a parallel menu; keep @ and / behavior/order unchanged.
-- [119] Eta default group names using the project name may duplicate for multiple groups in one project; do not auto-add subtitles/sequence disambiguation unless requested.
-- [134] 当用户批准带默认项的 UI 原型并让创建任务时，可按原型默认项建任务，但要把这些默认边界明确写进任务描述。
-- [138] Eta 聊天 first-token loading 应复用现有 ProcessBox/Loading 组件，使用 zh/en chat.json 成对文案和非空 aria-label；动画 motion-safe，已折叠历史不闪骨架。
-- [145] Eta web lib hooks style: prefer plain modules with `useSyncExternalStore` + external state (like fold.ts) or pure exported functions (like rail.ts); avoid heavy React state management for simple global/local storage-backed features.
-- [146] Eta web tests use `rstest` with `happy-dom`, importing from `@rstest/core`; setup forces Chinese locale in `beforeEach`.
 
 ## lesson
 
-- [3] Knip in Eta flags exports used only internally; make internal helpers non-exported (e.g., onboardedStorageKey).
-- [11] Do not conflate Eta's product mechanism with implementation details: the user's 'subagent' meant task-as-subagent in human workflow, while opaque internal Agent execution may be fine.
-- [14] Before proposing new Eta task/promotion behavior, check whether existing draft_task already covers it; a request to make a card 'in the turn' may mean visual grouping/folding, not a change to execution timing or task semantics.
-- [20] In Eta, tool descriptions are sent in every request, so agent underuse of draft_task is not a visibility problem; check competing prompts and decision-point policy first.
-- [21] In Eta, the default base prompt's todo-list escalation and its use of 'task' for session todos competes with board tasks and encourages inline continuation; to enforce chat-area info-only behavior, put an imperative product policy in the cached base system prompt and explicitly disambiguate session todo from board task.
-- [22] In Eta, don't assume a project-level instructions field exists as a global policy surface; use prompts/base.ts for product-wide prompt stance, and per-agent instructions/persona only for variation.
-- [26] Analysis can identify broader root causes, but user may deliberately choose a smaller experiment; present the broader cause and implement the narrower requested change.
-- [27] In Eta, do not treat a red pre-commit test as a flake without capturing/reproducing the failing test case.
-- [37] Eta task comment delivery 不能只依赖内存 live handle；运行中可 steer，结束后的评论需要持久化/入队续跑，否则会成无声记录。
-- [40] To keep queued Eta task replies out of chat, filter at the shared conversation query/source using held root message ids and cover both immediate send replies and reloaded host window replies.
-- [44] For Eta long-message folding, reuse the existing fold preference module and shared clamp UI across message types instead of duplicating folding logic in separate render paths.
-- [51] Removing an Eta WorkspacePanel tab must also remove the now-dead panel branch/container and migrate its tests to the page route; missing panel sections should route to dedicated pages.
-- [53] To fold pasted text inside sent Eta messages without changing the prompt, store paste-block ranges in message `data.blocks` and render the same chip by interval; legacy messages fall back to whole-message clamping.
-- [55] Before merging all Eta task work, verify each task branch actually has commits; long runs can die (e.g., provider stream error before start) leaving only uncommitted worktrees. Task status changes alone do not enqueue a rerun/continuation, so failed work needs explicit rerun/manual verification before merge.
-- [60] Eta web `sidebar-tree.test.tsx` 中按最近活跃排序的用例在并发下可能时间敏感/抖动；遇到红需单独复现后再判断是否回归。
-- [61] Eta 长任务反复死于 `Assistant message stream emitted error before start` 时，应视为 provider/stream 稳定性问题单独检查，不要当测试 flake 或直接假设可重跑成功。
-- [64] When reconciling Eta task branches with main, check whether main..branch has 0 commits; if yes and acceptance is verified, close the task. Do not merge or close based only on task status: failed/long runs may leave uncommitted worktrees, and uncommitted changes are not mergeable.
-- [67] In Eta, PRs must go through `open_pull_request`; `gh pr create` is blocked by akhook. If GitHub integration is not connected, fall back to a manual compare URL plus prepared PR body.
-- [71] When making Eta GitHub plugin optional/off-by-default, exclude GitHub from pending/everyone mount-wait sets; otherwise the disabled plugin still causes MOUNT_TIMEOUT_MS waits.
-- [72] In Eta, prefer hiding optional plugin surfaces from existing state.mounted / useGitHubMounted and optional backend loading instead of adding new feature flags or config round-trips.
-- [73] Eta web test matrix can have concurrency-sensitive flakes (including @eta/web#test, not only sidebar-tree recent-activity cases); reproduce isolated before treating a red run as a regression.
-- [77] Squash-merged Eta PR branches can still show commits in `main..branch`; use tree equality or `git merge-tree` to detect already-merged content, then close the branch/task instead of creating an empty merge.
-- [78] When Eta's GitHub plugin is disabled, also omit akhook's GitHub layer; otherwise `gh pr create` remains blocked even though GitHub is not loaded/connected.
-- [79] Eta backend plugin mounts and task-comment continuation only take effect after restarting the running host; frontend hiding depends on `hello.mounted` plus rebuilt web assets/refresh.
-- [80] Eta full-check flakiness is not limited to @eta/web: `@eta/app` has shown concurrency-sensitive failures too; isolate reproductions before treating them as regressions.
-- [84] 新增 Eta 插件开关后需 grep 部署配置是否重复定义同名 env/flag；#8 的 ETA_GITHUB 曾在 deploy/compose.yaml 写了两遍。
-- [86] Eta task comment continuation must key sessions to the task and carry the established session across runs; run-level keys make continued context and finish_task/working-run attribution brittle.
-- [87] Optional Eta plugins must also make their configured agent tools visibly unavailable/offline; otherwise agents may try them and fail with configured_tools_unavailable (e.g., GitHub open_pull_request/draft_issue after GitHub is hidden).
-- [89] Eta GitHub 隐藏/关闭后，若 agent 配置仍引用 open_pull_request 或 draft_issue，会出现 configured_tools_unavailable 并阻塞执行；关闭可选 GitHub 链路时必须同步清理/容错 GitHub-only 工具配置，PR 需走 manual compare URL 或显式启用 GitHub。
-- [96] Eta web 聊天里 tool call 自带的卡（ActivityRefCard：artifact / PR）由 ToolActivity 画在固定高度的 ProcessBox 过程盒内，会被一起折走；draft_task / task_card 不在过程盒里，它们走 Turn 的 `turn-tasks` 卡片层（画在答案旁边）。要让 tool 的产物卡常驻可见，就必须画进 turn-tasks 那一层，而不是留在过程盒里。
-- [101] Eta 折叠侧栏不要为保住固定 40px header/分隔线而把 logo 和控件挤成一行；折叠态页眉应只留 logo，把交互控件移到导航列表。
-- [104] Eta shared activity-card `frameClass` can hide width bugs: `max-w-md` looked like sidebar default width but was arbitrary; check shared style strings and both `<div>` vs `<a>/<button>` variants, and pin card fill behavior with tests.
-- [106] 修 Eta 聊天/侧栏 ActivityRefCard 宽度时，同步检查同一 turn-tasks 列里的 .task-fold max-width，避免 ref 卡铺满而 draft_task/task_card 折叠行仍限宽造成视觉错位。
-- [107] 合并 Eta 任务分支前检查工作区是否干净；若有未提交的本地改动，先单独提交或清理，避免脏工作区影响合并或把无关改动卷入。
-- [109] Eta collapsed sidebar rail: Button base is inline-flex, so mx-auto alone does not center it; use `mx-auto flex` or equivalent block flex, and test that the trigger has mx-auto and no residual inline-flex.
-- [128] When changing Eta chat-panel while another branch is modifying its detail side, merge only the smallest conflict-relevant change and do not absorb or refactor detail conversation structure.
-- [114] .eta/MEMORY.md is now tracked in Eta; keep it dprint-formatted and commit/clean dirty MEMORY.md before merges.
-- [118] If Eta UI changes from whole-page scrolling to fixed inner scrolling, delete now-dead back-to-top components and update tests/knip.
-- [120] Eta long runs can end as empty successful responses after large context (e.g., input >250k, output 1), appearing as missing finish_task; inspect provider usage and assistant turns before rerunning or blaming the agent.
-- [122] If an Eta task died dirty without finish_task, first classify the cause; if it looks like context overflow but the code/tests are otherwise sound, finish small gaps manually rather than blindly rerunning.
-- [129] Eta 的上下文压缩从来没装配：summarizer 是以插件形式进会话的（eta-harness/src/open.ts 里 `options.compaction === undefined ? undefined : new CompactionService(...)`，注释即「runs unbound」），而 apps/eta 从不传 summarizer、也不依赖 @eta/compaction（eta-server 的 server.ts / manager.ts 只转发）。后果：会话 journal 里零条 compaction 条目、上下文单调涨到 provider 窗口（实测 123k–260k），64k 天花板（DEFAULT_MAX_CONTEXT_TOKENS）根本没机会生效。见 #16。
-- [130] Eta 长会话在窗口边界的典型死法：provider 回「成功但空」补全（usage output=1、content 里无 toolCall 无 text、thinking 只剩 1–3 字符），kernel/generation.ts 因 stopReason 既非 error 也非 length 而正常结束回合，runner 只会 nudge 一次然后把失败写成「The run ended without calling finish_task.」——是上下文事故，不是执行者忘了汇报。见 #17。
-- [135] Eta 中 provider 返回成功但空（stopReason=stop、无 toolCall/text、output≈1）应作为上下文溢出/退化响应处理；不能依赖非标准 provider 给出 error/length 才恢复。
-- [139] 不要把 Eta 聊天 ProcessBox 渲染条件写成 active steps 非空；零 block 的等待态返回 null 会制造空白并造成卡住观感，应预渲染固定尺寸窗口并提供 loading。
-- [140] 这台机器的 bun 是 1.4.2，而 package.json 锁 bun@1.4.3；`apps/*/typecheck` 里的 `bun check` 是 1.4.3 的内建命令，在 1.4.2 下报 `Script not found "check"`，于是 lefthook pre-commit 的 verify 步骤必然失败。手动跑等价校验（bunx tsc --noEmit / eslint / dprint / turbo build）后用 `git commit --no-verify`，别把本地 bun 版本升给正在跑的 host。
-- [142] Eta GitHub 插件默认关闭时 `open_pull_request` 报「未连接」，且 akhook 挡 `gh pr create`；此时用已登录的 `gh` 走 REST API 直接建 PR（非 akhook 屏蔽的 `gh pr create` 包装），不要静默失败，也不要为建一个 PR 擅自带 `--github` 重启正在跑的 host（属产品决定）。见 #8/#82。
-- [151] [task-23~1798#151] Task #23 depends on task #22 completing, but task #22 is still active (status: working). The esm-mode branch has packages/eta-esm-mode/, but the task-23 worktree branch (eta/task-23) does not contain the prerequisite code from task #22. Cannot proceed with task #23 until task #22 completes and its changes are available on the working branch.
-- [152] Eta 聊天实时回复：流式过程中无法判断正在写的这段文字是不是最后一块（后面可能还有工具调用或思考），所以不要按「是不是最后一块」写分支，也不要把最后一段文字拿到框外当「流式答案」。流式期间（working/queued/stopping）所有内容，包括文字，都放在过程框里；结束后才把结尾那段文字（行的 text，同 `splitReply`）取出来作为答案。兜底：中断（写到一半停下：已写的文字作答案 + Stopped；什么都没写只显示 Stopped）、报错（不显示答案，只显示过程行 + 失败原因）、既没有工具也没有文字（框标题 Working…，结束后没有过程行也没有答案）、多段文字（流式时逐段都在框里；结束后结尾连续的文字段是答案，之前的进过程行）、结束瞬间（host 用一次 `timeline.finish` 写入 status+text，不会有「已结束但没有文字」的空档）、流式中重新加载看不到会话（用保存的步骤）。这条与 [139] 不同：[139] 讲框的渲染条件不能写成「active 且 steps 非空」，这条讲流式期间不能猜哪段是最后一块。这条原则被反复遗忘（#992、#510 原型都违反过），改实时回复前先对照。(#510)
+## core
+- [940] (2026-12-15 @eta-core) [lesson] 排查「agent 没被唤醒」先查库而非 runtime：message 表 data.woke/joined 为空、participant.session_id 为 null、last_seq=0、logs span 数为 0，即说明从未进入调度，不是 runtime 启动失败。
+- [942] (2026-12-15 @eta-core) [lesson] 排查「已落地的修复没生效」时先核对运行中进程的二进制版本：readlink /proc/<pid>/exe 对照 jj 标签（如 fork-v0.6.0-rc.7-jj.2 早于 #25–#30）。曾把 #27 的悬空 @ 残留误判为清理时序缺口，实为线上 eta-host 跑的是旧构建。
+- [943] (2026-12-15 @eta-core) [lesson] eta-host 部署靠 just up eta-host-jj + switch；仅 bookmark set / 落卡不会更新运行中进程。旧构建里 #25–#30 的逻辑（finish_task 先结算再 submit、Guarded jj wrapper 注入 PATH、160k 压缩上限与防空转护栏）都不在线。
+- [946] (2026-12-15 @eta-main) [preference] 推送到 Eta fork 前必须先 sync fork：jj git fetch upstream 后把定制提交栈（custom-task-jj 等）rebase 到最新 upstream main 之上，再 push；推送后直接由 GitHub Actions 打构建即可，无需再问。
+- [947] (2026-12-15 @eta-main) [lesson] 在 Eta fork 上把定制提交栈 rebase 到新 upstream main 时，若栈中包含不可变提交（如已发布 tag fork-eta-host-jj-v0.6.0-rc.7.1），jj rebase 需加 --ignore-immutable，否则拒绝执行。
+- [948] (2026-12-15 @eta-main) [lesson] 本地 bun 1.4.5 与锁定的 1.4.3 存在差异，会导致 packages/eta-harness/test/realm/esm-mode.test.ts 的列号断言预先失败（期望 20 实测 28）；属已知预先存在，不阻塞推送判断。
+- [951] (2026-12-15 @eta-core) [decision] Eta fork 发布标签与 workflow 版本提取规则必须保持一致：workflow 从 fork-eta-host-jj-v${version} 提取 version，因此标签中的 jj 不会进入 eta-host.json 的 version；fork 定制标识应由 Nix 派生版本单独追加（如 -jj），不得误认为 source.json 的版本字段。
+- [952] (2026-12-15 @eta-core) [lesson] 发布前必须同时核对 tag 命名、workflow 的 TAG 参数展开、eta-host.json，以及 Nix 派生版本。旧命名 fork-v0.6.0-rc.7-jj.2 会让 version 带 -jj.2；新命名 fork-eta-host-jj-v0.6.0-rc.7.2 则提取为 0.6.0-rc.7.2，不能混用两套语义。
+- [954] (2026-12-15 @eta-main) [lesson] Eta 语境里“上游”有两义：git remote upstream 是 0xfe-project/eta；代码里 Releases.upstream/ETA_HOST_UPSTREAM 是 host 取 release 的来源，fork 构建被 workflow 设为 github.repository=losslauralin/eta。回答前先区分，别混用。
+- [955] (2026-12-15 @eta-main) [lesson] semver 排序坑：0.6.0-rc.7-jj.2 > 0.6.0-rc.7.2，补 -jj 的 0.6.0-rc.7.2-jj 也低于 rc.7-jj.2（alphanumeric 标识符优先级低于 numeric）。fork 换 tag 命名会让 upgrade.ts:404 判为 older than this build 而拒绝升级。
+- [956] (2026-12-15 @eta-main) [lesson] 在 esmrun 里跑 gh release view 等网络命令必须加 .timeout(...)/--timeout，否则会卡死整条指令；诊断结论不要依赖可能挂起的 gh 调用。
+- [960] (2026-12-15 @eta-main) [decision] nix-config 里 eta-host 的 source 必须准确取到当前 fork release 的二进制并给出正确名称/版本（不能取错 release 或版本串）；用户已就此项授权修改 nix-config。
+- [961] (2026-12-15 @eta-main) [decision] 排查 release/版本问题时不得调用 0xfe-project/eta 的 GitHub API（既有禁令），只依据本地 tag、fork 仓库与源码。
+- [962] (2026-12-15 @eta-main) [lesson] packages/releases/src/releases.ts:60 的 HOST_TAG 只认 ^v\d+\.\d+\.\d+，fork 的 fork-eta-host-jj-v* / fork-v* tag 全被 isHostTag/isHostRelease/newestHost 过滤；fork 构建的 release 来源是 losslauralin/eta，所以 eta-host upgrade 找不到任何 host release。
+- [963] (2026-12-15 @eta-main) [lesson] releases.ts:356 的 byVersion 与 apps/eta/src/machines/builds.ts:171 的 daemon 下载地址硬编码 v${version}；修 HOST_TAG 不够，这些拼 tag 处需共用前缀常量，否则对 fork release 请求不存在的 v0.6.0-rc.7.2。
+- [964] (2026-12-15 @eta-main) [lesson] 0.6.0-rc.7.2 是 fork 自己的构建序号（tag 挂在 0c48348eb，rc.7.1 挂 2c3cd569），本地 git tag 只到 v0.6.0-rc.7；不要把它当成 0xfe-project/eta 发布的版本号。
+- [968] (2026-12-15 @eta-main) [lesson] Eta fork 版本号不由 workflow 自动递增，而是完全取自推送的 tag；沿用现有命名时，下一个版本可手动设为 fork-eta-host-jj-v0.6.0-rc.7.3，nix-config 再派生为 0.6.0-rc.7.3-jj。
+- [970] (2026-12-16 @eta-main) [decision] Eta 群配置中只有 eta-arch 是 steward；其他项目 agent 不应默认承担主理人、全局编排或派活职责。
+- [971] (2026-12-16 @eta-main) [lesson] 直接回复某个 agent 的消息会将 mentions 限定为该 agent，导致其他 agent（包括 steward）不被唤醒；不能据此判断群里缺少 agent 或配置失效。
+- [972] (2026-12-16 @eta-main) [lesson] 共享 instructions 若包含 draft_task、编排、验收和返工等主理人流程，会让所有 agent 表现得像主理人；角色边界必须在 agent 配置或 skill 引导中明确限制。
+- [974] (2026-12-16 @eta-main) [decision] eta-dispatch 的编排、draft_task、验收、返工和落地流程必须限制为 steward/主理人使用；普通项目 agent 不得因共享 skill 或 instructions 被引导成主理人。
+- [977] (2026-12-16 @eta-main) [lesson] 将 jj guard 写入 host 进程 PATH 会影响所有继承该环境的项目和会话；不能仅依据 Eta task workspace 的安全需求扩大到全局。
+- [978] (2026-12-16 @eta-main) [lesson] 把 jj git init/clone 与 fetch/push 一并禁止会阻断外部项目初始化；guard 的限制范围必须按是否影响共享 operation log 区分。
+- [981] (2026-12-16 @eta-main) [lesson] jj guard 反馈来自其他项目群的 agent，但根因是 eta-host 将 wrapper 注入自身全局 PATH，导致所有继承该环境的会话都受影响；不能把跨项目 agent 的报错误判为 Eta 群配置问题。
+- [983] (2026-12-16 @eta-main) [lesson] jj guard 的实际反馈来自其他项目群的 agent，但根因是 eta-host 将 wrapper 注入自身全局 PATH，导致所有继承该环境的会话都受影响；不能把跨项目 agent 的报错误判为 Eta 群配置问题。
+- [985] (2026-12-16 @eta-main) [decision] jj guard 已整体移除，因此不再需要区分或拦截 git init、git clone 等操作。
+- [986] (2026-12-16 @eta-main) [decision] Eta 的 jj guard 整体移除；不再生成 wrapper、修改 host 全局 PATH 或拦截任何 jj 操作。旧 wrapper 仅在启动时清理，且只删除带有明确 wrapper 标记的文件。
+- [987] (2026-12-16 @eta-main) [lesson] jj guard 是无效且有害的软限制：wrapper 暴露 ETA_JJ_RAW=1，任何 agent 都能绕过；同时注入 host 全局 PATH 并拦截 init/clone，造成跨项目噪音和功能阻断。此类实现应直接移除，而非继续扩大例外。
+- [996] (2026-12-16 @eta-main) [lesson] jj guard 是无效且有害的软限制：wrapper 可通过公开的 ETA_JJ_RAW=1 绕过，却注入 eta-host 全局 PATH，误伤其他项目和所有继承 host 的会话；应整体移除而非继续扩大例外。
+- [1010] (2026-12-16 @eta-main) [decision] 编排时先按群成员模块分工选择最合适的执行者，优先派给其他 agent；无合适执行者时可自己做或请求用户加人。
+- [1011] (2026-12-16 @eta-main) [decision] 编排者默认不接自己创建的卡，但没有合适他人、属于唯一职责或用户明确点名时可自派；应先依据分工选择负责人。
+- [1012] (2026-12-16 @eta-main) [decision] Eta 的 jj guard 整体移除，不再注入 task 会话或 host PATH，也不再拦截 jj 操作；旧 wrapper 仅在启动时清理。
+- [1013] (2026-12-16 @eta-main) [decision] Eta 群中只有 eta-arch 是 steward；其他 agent 不应默认承担主理人、全局编排或派活职责。
+- [1014] (2026-12-16 @eta-main) [decision] 编排任务时必须先查看群成员的模块分工，优先把任务派给最合适的其他 agent；编排者默认不自派，但无合适执行者、唯一职责或用户明确点名时可自做，也可请求用户加人。
+- [1015] (2026-12-16 @eta-main) [decision] jj guard 整体移除：不再注入 host 全局 PATH、生成或拦截 jj wrapper；旧 wrapper 仅在启动时清理，且只删除带明确 wrapper 标记的文件。
+- [1016] (2026-12-16 @eta-main) [lesson] 共享的 eta-dispatch skill 和通用 instructions 若没有明确角色边界，会让普通 agent 也执行主理人的编排、验收和返工流程；角色限制必须在引导中明确。
+- [1017] (2026-12-16 @eta-main) [lesson] jj guard 通过 ETA_JJ_RAW=1 可被任意 agent 绕过，却仍会因 host 全局 PATH 注入误伤跨项目会话；这种软限制既无安全收益又制造噪音，应直接移除。
