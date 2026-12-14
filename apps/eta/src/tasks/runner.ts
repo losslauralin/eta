@@ -531,6 +531,19 @@ interface Live {
   said: string;
 }
 
+/**
+ * A `finish_task` that passed every refusal, with the run, its task and the words already worked
+ * out: what `submit` writes and `report` writes once the workspace is settled.
+ */
+interface CheckedSubmission {
+  run: RunRecord;
+  live: Live;
+  task: TaskRecord;
+  executor: TaskActor;
+  summary: string;
+  notify: string[];
+}
+
 interface Ended {
   status: "completed" | "failed" | "interrupted";
   error?: string | undefined;
@@ -1790,9 +1803,43 @@ export class TaskRunner implements TaskRuns {
   /**
    * The executor says it is done (or stuck). The summary becomes a comment, the task moves to
    * review, and the same words are posted in the conversation the task came from, as the agent.
-   * Returns what to tell the model, or throws what it should hear as an error.
+   * Returns what to tell the model, or throws what it should hear as an error. `report` is what the
+   * tool calls: it settles the workspace before the task moves.
    */
   submit(runId: string, submission: Submission): string {
+    return this.#submitChecked(
+      this.#checkSubmission(runId, submission),
+      submission,
+    );
+  }
+
+  /**
+   * `finish_task` as the tool runs it: the workspace is settled first, so the change the task
+   * produced is on record before the task moves — the move to review is what starts the tasks
+   * waiting for it, and a task's workspace is cut from the change its dependency reported.
+   *
+   * Everything `submit` refuses is refused before the workspace is touched, so a `finish_task`
+   * with no summary or a name that is not the group's still writes nothing at all.
+   */
+  async report(runId: string, submission: Submission): Promise<string> {
+    // Everything `submit` refuses, refused before the workspace is touched: a call that is going
+    // to be turned away settles nothing.
+    this.#checkSubmission(runId, submission);
+    // Only a report of finished work settles: a `blocked` run leaves its workspace alone.
+    const note =
+      submission.status === "in_review"
+        ? await this.undelivered(runId)
+        : undefined;
+    // Checked again, because settling is a wait: what was true before it may not be now.
+    const said = this.#submitChecked(
+      this.#checkSubmission(runId, submission),
+      submission,
+    );
+    return note === undefined ? said : `${said}\n\n${note}`;
+  }
+
+  /** Everything that can refuse a `finish_task`, before anything is written. */
+  #checkSubmission(runId: string, submission: Submission): CheckedSubmission {
     const run = this.#deps.runs.get(runId);
     const live = this.#live.get(runId);
     if (run === undefined || live === undefined || run.status === "queued")
@@ -1800,9 +1847,6 @@ export class TaskRunner implements TaskRuns {
     if (live.reported)
       throw new Error("this run has already finished the task");
     const task = this.#task(run.taskId);
-    // Reporting is the end of waiting: what the run parked on is not waited for any more.
-    if (live.watch !== undefined)
-      this.#cancelWatch(task.id, "The task was reported.");
     const executor: TaskActor = {
       kind: "agent",
       agentId: this.#executorOf(task),
@@ -1811,6 +1855,17 @@ export class TaskRunner implements TaskRuns {
     if (summary === "") throw new Error("finish_task needs a summary");
     // Checked before anything is written: a name that is not the group's refuses the whole call.
     const notify = this.#notifyOf(task, submission.notify ?? []);
+    return { run, live, task, executor, summary, notify };
+  }
+
+  /** A checked `finish_task` said and written: the comment, the status, and the words posted. */
+  #submitChecked(
+    { run, live, task, executor, summary, notify }: CheckedSubmission,
+    submission: Submission,
+  ): string {
+    // Reporting is the end of waiting: what the run parked on is not waited for any more.
+    if (live.watch !== undefined)
+      this.#cancelWatch(task.id, "The task was reported.");
     // The comment is the executor's own words: the run that wrote it does not read it back.
     this.#deps.board.comment(task.id, summary, executor, { deliver: false });
     // A task the executor split into subtasks takes its status from them, not from this run.
@@ -1917,8 +1972,11 @@ export class TaskRunner implements TaskRuns {
   }
 
   /**
-   * What the executor of a task in a workspace has not delivered yet when it reports the task done:
-   * unsealed work in `@`, or changes no remote has when the project requires a push. Only a note for
+   * Settles the `jj` workspace of a task whose executor reports it done, and says what of it the user
+   * cannot see yet: unsealed work in `@`, or changes no remote has when the project requires a push.
+   *
+   * This is also the write of the task's head (`eta_jj_task.head_change_id`), which is what a task
+   * waiting for this one is cut from, so `report` runs it before the status moves. Only a note for
    * `finish_task` to add to what it says (it never refuses), so a task in local mode, a run on
    * another machine than the project's, a task no `jj` workspace is recorded for, and any failure
    * to ask all give nothing.

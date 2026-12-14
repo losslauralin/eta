@@ -8,6 +8,7 @@
 import type { BoardTaskDetail } from "@eta/client-contracts";
 import type { Request } from "./support/models";
 import type { World } from "./support/world";
+import { existsSync } from "node:fs";
 import { mkdir, mkdtemp, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
@@ -261,5 +262,98 @@ describe("finish_task in the project's own directory", () => {
     const r = await room({ workspace: "local", repository: false });
     expect(r.results[0]).toContain("is now [in_review]");
     expect(r.results[0]).not.toContain("Not delivered");
+  });
+});
+
+/* --------------------------------------------- one task's report is the next one's base */
+
+/**
+ * `R1 -> R2` with `requireDone: false`: R2 waits with a run queued, and R1's move to review is what
+ * starts it. That move runs `pump`, which starts the run at once, and the run's workspace is cut
+ * from what R1 produced (`resolveTaskParents` reads `eta_jj_task.head_change_id`). So R1's head has
+ * to be settled before the status moves: settled after, R2 is cut from the baseline and silently
+ * lacks the work it was told it depends on.
+ */
+describe("a task that waits for another's report", () => {
+  it("starts on the change the other task reported, not on the baseline", async () => {
+    const repo = await repository();
+    await writeFile(join(repo, "baseline.txt"), "baseline");
+    await sh(`cd ${shellQuote(repo)} && jj commit -m "the baseline"`);
+    const changeOf = async (path: string, revset: string): Promise<string> =>
+      (
+        await sh(
+          `cd ${shellQuote(path)} && jj log --no-graph -r "${revset}" -T 'change_id'`,
+        )
+      ).trim();
+    // The baseline alone is where a task with nothing to build on starts.
+    const baseline = await changeOf(repo, "@-");
+
+    const results: string[] = [];
+    const { models } = scriptedModels(async (request) => {
+      if (!onTask(request)) return say("ok");
+      if (request.lastRole === "toolResult") {
+        results.push(request.last);
+        return say("done");
+      }
+      const brief = request.transcript[0] ?? "";
+      const number = Number(/task #(\d+)/.exec(brief)?.[1]);
+      // The first task seals a change of its own; the second one has nothing to do.
+      const where = /You work in (\S+), an isolated jj workspace/.exec(brief);
+      if (number === 1 && where !== null) {
+        const path = where[1]!.replace(/,$/, "");
+        await writeFile(join(path, "from-r1.txt"), "r1");
+        await sh(`cd ${shellQuote(path)} && jj commit -m "R1 work"`);
+      }
+      return call("finish_task", { summary: `#${number} done.` });
+    });
+    const w = await world({ models });
+    const ada = await w.agent("Ada");
+    const project = await w.project({ path: repo });
+    const group = await w.group(project.id, [ada.id], "chain");
+    const detail = (id: string): BoardTaskDetail =>
+      w.host.product.board.detail(id)!;
+    const make = (
+      title: string,
+      extra: { dependsOn?: { task: string }[] } = {},
+    ): BoardTaskDetail =>
+      w.host.product.board.create(
+        {
+          title,
+          description: `Do ${title}`,
+          status: "todo",
+          conversationId: group.id,
+          workspace: "worktree",
+          dependsOn: extra.dependsOn,
+        },
+        { kind: "agent", agentId: ada.id },
+      );
+
+    const first = make("First");
+    const second = make("Second", { dependsOn: [{ task: first.id }] });
+    // The second one waits: its run is queued and it has no workspace yet.
+    await until(
+      () => detail(second.id).runs.at(-1)?.queueReason === "waiting_deps",
+    );
+    expect(detail(second.id).runs.at(-1)?.status).toBe("queued");
+    expect(
+      existsSync(join(w.host.dataDir, "worktrees", project.id, "task-2")),
+    ).toBe(false);
+
+    await until(() => detail(second.id).status === "in_review");
+
+    // What the first one reported was on record when the second one was cut from it.
+    const store = new JjStore(w.host.db);
+    const reported = store.getTask(first.id)!;
+    const started = store.getTask(second.id)!;
+    expect(reported.headChangeId).not.toBeNull();
+    expect(reported.headChangeId).not.toBe(baseline);
+    expect(started.baseChangeIds).toEqual([reported.headChangeId]);
+    expect(started.baseChangeIds).not.toContain(baseline);
+    // And the workspace really sits on it: the second task's change is parented by the first's.
+    expect(await changeOf(started.workspacePath, "@-")).toBe(
+      reported.headChangeId,
+    );
+    expect(existsSync(join(started.workspacePath, "from-r1.txt"))).toBe(true);
+    expect(results).toHaveLength(2);
   });
 });
