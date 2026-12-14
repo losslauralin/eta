@@ -12,13 +12,30 @@
  * A machine without `jj` skips the whole file, visibly.
  */
 import { execFile } from "node:child_process";
-import { accessSync, constants, existsSync, realpathSync } from "node:fs";
-import { mkdir, mkdtemp, rm, symlink, writeFile } from "node:fs/promises";
+import {
+  accessSync,
+  constants,
+  existsSync,
+  realpathSync,
+  statSync,
+} from "node:fs";
+import {
+  mkdir,
+  mkdtemp,
+  readFile,
+  rm,
+  symlink,
+  writeFile,
+} from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import process from "node:process";
 import { afterAll, beforeAll, describe, expect, it } from "vitest";
-import { jjWrapperScript } from "../src/tasks/jj/wrapper";
+import {
+  installJjWrapper,
+  jjWrapperScript,
+  prependPathEntry,
+} from "../src/tasks/jj/wrapper";
 
 /** The real binary the wrapper embeds: the first `jj` on this process's PATH. */
 const realJj = ((): string | null => {
@@ -384,3 +401,103 @@ jjSuite("the two escapes", () => {
     expect(ran.stderr).toMatch(/remote/i);
   });
 });
+
+describe("the install eta-host does itself", () => {
+  it("writes the wrapper as an executable and leaves it alone the second time", async () => {
+    const dataDir = await mkdtemp(join(work, "data-"));
+    const dir = installJjWrapper(dataDir);
+    expect(dir).toBe(join(dataDir, "agent-bin"));
+    const script = join(dir, "jj");
+    expect(statSync(script).mode & 0o777).toBe(0o755);
+    expect(await readFile(script, "utf8")).toBe(jjWrapperScript());
+    // A start over the same data directory reads the file and writes nothing.
+    const before = statSync(script);
+    expect(installJjWrapper(dataDir)).toBe(dir);
+    const after = statSync(script);
+    expect(after.ino).toBe(before.ino);
+    expect(after.mtimeMs).toBe(before.mtimeMs);
+  });
+
+  it("replaces a wrapper an older version of eta wrote", async () => {
+    const dataDir = await mkdtemp(join(work, "data-stale-"));
+    const dir = installJjWrapper(dataDir);
+    await writeFile(join(dir, "jj"), "#!/bin/sh\necho stale\n", {
+      mode: 0o755,
+    });
+    expect(installJjWrapper(dataDir)).toBe(dir);
+    expect(await readFile(join(dir, "jj"), "utf8")).toBe(jjWrapperScript());
+    expect(statSync(join(dir, "jj")).mode & 0o777).toBe(0o755);
+  });
+
+  it("puts the directory first on a PATH once, and gives the PATH back", () => {
+    const env = { PATH: "/usr/bin:/bin" };
+    const restore = prependPathEntry("/tmp/eta-agent-bin", env);
+    expect(env.PATH).toBe("/tmp/eta-agent-bin:/usr/bin:/bin");
+    // A second start adds nothing, so its cleanup takes nothing away.
+    const again = prependPathEntry("/tmp/eta-agent-bin", env);
+    expect(env.PATH).toBe("/tmp/eta-agent-bin:/usr/bin:/bin");
+    again();
+    expect(env.PATH).toBe("/tmp/eta-agent-bin:/usr/bin:/bin");
+    restore();
+    expect(env.PATH).toBe("/usr/bin:/bin");
+  });
+
+  it("leaves this process's own PATH as it found it", () => {
+    const before = process.env.PATH;
+    const dir = join(work, "agent-bin");
+    const restore = prependPathEntry(dir);
+    expect(process.env.PATH?.split(":")[0]).toBe(dir);
+    restore();
+    expect(process.env.PATH).toBe(before);
+  });
+});
+
+jjSuite("two installs on one PATH", () => {
+  it("skips the other host's wrapper instead of handing the call back to it", async () => {
+    // Two hosts in one process, each with its own data directory, is what a test run does: their
+    // two wrapper directories sit on one PATH, and a wrapper that took the other for the real `jj`
+    // would exec it, and it would exec this one, for as long as the process lives.
+    const first = installJjWrapper(await mkdtemp(join(work, "data-a-")));
+    const second = installJjWrapper(await mkdtemp(join(work, "data-b-")));
+    const ran = await run("sh", ["-c", "jj --version"], {
+      cwd: work,
+      env: environment({
+        PATH: `${second}:${first}:${process.env.PATH ?? ""}`,
+      }),
+      timeoutMs: 10_000,
+    });
+    expect(ran.killed).toBe(false);
+    expect(ran.code, ran.stderr).toBe(0);
+    expect(ran.stdout).toMatch(/^jj \d+\.\d+\.\d+/);
+  });
+});
+
+jjSuite(
+  "the wrapper eta-host installed, found the way a shell finds it",
+  () => {
+    it("refuses jj op restore, and ETA_JJ_RAW=1 reaches the real binary", async () => {
+      const dataDir = await mkdtemp(join(work, "data-run-"));
+      const binDir = installJjWrapper(dataDir);
+      const dir = await repo();
+      const before = await changeId(dir, "@");
+      // The command is the bare `jj` a spawned shell resolves, not a path to the wrapper: the PATH
+      // entry the host adds is the whole of the install.
+      const path = `${binDir}:${process.env.PATH ?? ""}`;
+      const refused = await run("sh", ["-c", "jj op restore '@-'"], {
+        cwd: dir,
+        env: environment({ PATH: path }),
+        timeoutMs: 30_000,
+      });
+      expect(refused.code).not.toBe(0);
+      expect(refused.stderr).toContain("eta-jj-guard:");
+      expect(await changeId(dir, "@")).toBe(before);
+      const raw = await run("sh", ["-c", "ETA_JJ_RAW=1 jj --version"], {
+        cwd: dir,
+        env: environment({ PATH: path }),
+        timeoutMs: 30_000,
+      });
+      expect(raw.code, raw.stderr).toBe(0);
+      expect(raw.stdout).toMatch(/^jj \d+\.\d+\.\d+/);
+    });
+  },
+);

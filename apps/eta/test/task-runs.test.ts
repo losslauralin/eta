@@ -46,10 +46,16 @@ const finishes =
         ? say("finished")
         : call("finish_task", { summary });
 
+/**
+ * A `jj` command as eta itself runs one, not as an agent does: `ETA_JJ_RAW=1` is the door
+ * `runJj` uses, and it is what steps around the guarded wrapper a live product has put first on
+ * this process's PATH (`src/tasks/jj/wrapper.ts`).
+ */
 const jj = (cwd: string, ...args: string[]): string =>
   execFileSync("jj", ["--no-pager", "--color=never", ...args], {
     cwd,
     encoding: "utf8",
+    env: { ...process.env, ETA_JJ_RAW: "1" },
     stdio: ["ignore", "pipe", "ignore"],
   }).trim();
 

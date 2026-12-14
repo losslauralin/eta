@@ -181,6 +181,7 @@ import { TaskBoard } from "./tasks/board";
 import { TaskCards } from "./tasks/cards";
 import { TaskDraftExpirer } from "./tasks/draft-timeout";
 import { JjStore } from "./tasks/jj/store";
+import { installJjWrapper, prependPathEntry } from "./tasks/jj/wrapper";
 import { tasksPlugin } from "./tasks/plugin";
 import { TaskRunner } from "./tasks/runner";
 import { TaskRunStore } from "./tasks/runs";
@@ -652,6 +653,13 @@ export function createProduct(options: {
   // the rows whose task or project is gone are swept now.
   const jjStore = new JjStore(db);
   jjStore.sweepOrphans();
+  // The guarded `jj` (`tasks/jj/wrapper.ts`): written under this host's own data directory and put
+  // first on the PATH this process spawns every session with, so the guard reaches an agent without
+  // any packaging installing it. Windows has no `sh` to run it, and there the PATH is left alone.
+  const restoreJjWrapperPath =
+    process.platform === "win32"
+      ? () => {}
+      : prependPathEntry(installJjWrapper(dataDir), process.env);
   const taskOfRun = (runId: string) => runRows.get(runId)?.taskId;
   // What each task's runs used, in tokens: counted from the model layer (eta's own loop) or from a
   // run's transcript (an external runtime), and filled in once for the runs from before.
@@ -2163,6 +2171,9 @@ export function createProduct(options: {
       await captainAudit.close();
       await web?.close();
       await search.close();
+      // Last: the directory this start put first on the PATH leaves with it, so a test's next host,
+      // or a restart, begins from the PATH it found, with no temporary data directory still in it.
+      restoreJjWrapperPath();
     },
     async mount(server) {
       running = server;

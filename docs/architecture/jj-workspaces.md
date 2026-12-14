@@ -211,10 +211,15 @@ it (they follow change ids; only commit ids move).
 
 ## Guarded wrapper
 
-`jjWrapperScript` (`wrapper.ts`) generates a POSIX `sh` script. Packaging installs it at
-`$out/libexec/eta/agent-bin/jj` and puts that directory first on the agent's `PATH`; it finds the
-real `jj` as the first `jj` on `PATH` that is not itself. Humans never run it, and eta's own calls
-do not either: `runJj` sets `ETA_JJ_RAW=1`, which `exec`s the binary unchanged.
+`jjWrapperScript` (`wrapper.ts`) generates a POSIX `sh` script, and `eta-host` installs it itself:
+on every start it writes the script to `<dataDir>/agent-bin/jj` (`installJjWrapper`, atomically,
+mode `0755`, skipped when the text is already there) and puts that directory first on its own
+`PATH` (`prependPathEntry`), which the sessions it spawns inherit — the entry is taken off again
+when the product closes. No packaging installs it, so a host started from a checkout is guarded
+too; Windows has no `sh` to run it and keeps the `PATH` it had. The script finds the real `jj` as
+the first `jj` on `PATH` that is not one of these wrappers: its own directory, and every other
+copy (two hosts on one `PATH` would otherwise hand a call back and forth for good). Humans never run it, and eta's own calls do not
+either: `runJj` sets `ETA_JJ_RAW=1`, which `exec`s the binary unchanged.
 
 Why it exists: an agent that runs `jj undo` or `jj op restore` rewrites the operation log of every
 workspace in the repository at once, an `absorb` rewrites an upstream change a sibling task sits
