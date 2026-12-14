@@ -441,7 +441,10 @@ export function captainSessionTools(
           ),
           base: Type.Optional(
             Type.String({
-              description: "Branch, commit, or #N the worktree starts from.",
+              description:
+                "A `jj` revset (a change id, a bookmark, `trunk()`, …) or `#N` naming another " +
+                "task, the workspace starts at. Explicit overrides the automatic fan-in of " +
+                "what the task depends on.",
             }),
           ),
           parent: Type.Optional(

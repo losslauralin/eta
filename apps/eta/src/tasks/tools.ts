@@ -253,9 +253,13 @@ const dependsOnParameter = Type.Optional(
       description:
         "Tasks this one waits for: its work starts only once every one of them is in review or " +
         "done (done only, with requireDone). Use it to order work that builds on other work; " +
-        "independent tasks run in parallel. With exactly one dependency in the same project and " +
-        "no base, the worktree starts from that task's branch. A cycle, or a cancelled task, is " +
-        "refused.",
+        "independent tasks run in parallel. Without a `base`, the workspace is made by " +
+        "multi-parent `jj` fan-in from what they produced: every dependency in this project that " +
+        "produced a change takes part, in_review or done alike, one with no code (research, a " +
+        "suggestion, a `local` task) is skipped, and when a code dependency is done the project's " +
+        "baseline joins too, since its code may already be squashed into it; `heads(...)` folds a " +
+        "chain or a diamond into the one or two parents `@` needs, so nothing has to reach the " +
+        "main line first. A cycle, or a cancelled task, is refused.",
     },
   ),
 );
@@ -569,10 +573,12 @@ function conversationTools(
       base: Type.Optional(
         Type.String({
           description:
-            "A branch name, a commit, or `#N` naming another task, that the task's worktree " +
-            "starts at. Write it whenever the work does not belong to the project checkout's " +
-            "current line: an executor in an isolated session cannot guess it. Absent is the " +
-            "project checkout's HEAD.",
+            "A `jj` revset (a change id, a bookmark, `trunk()`, …) or `#N` naming another " +
+            "task, that the task's workspace starts at, as its single parent. Explicit " +
+            "overrides the automatic fan-in: the task still waits for its dependencies, but " +
+            "starts from exactly this revision, which is how it gets a baseline of its own. " +
+            "Absent inherits the code they produced (a multi-parent `jj` merge; the project's " +
+            "default base when none did).",
         }),
       ),
       assignee: Type.Optional(
@@ -645,10 +651,12 @@ function conversationTools(
       base: Type.Optional(
         Type.String({
           description:
-            "A branch name, a commit, or `#N` naming another task, that the task's worktree " +
-            "starts at. Write it whenever the work does not belong to the project checkout's " +
-            "current line: an executor in an isolated session cannot guess it. Absent is the " +
-            "project checkout's HEAD.",
+            "A `jj` revset (a change id, a bookmark, `trunk()`, …) or `#N` naming another " +
+            "task, that the task's workspace starts at, as its single parent. Explicit " +
+            "overrides the automatic fan-in: the task still waits for its dependencies, but " +
+            "starts from exactly this revision, which is how it gets a baseline of its own. " +
+            "Absent inherits the code they produced (a multi-parent `jj` merge; the project's " +
+            "default base when none did).",
         }),
       ),
       assignee: Type.Optional(
@@ -1082,7 +1090,7 @@ function runTools(
       base: Type.Optional(
         Type.String({
           description:
-            "A branch, a commit, or `#N`, its worktree starts at. Absent with exactly one dependency in this project: that task's branch; else the project checkout's HEAD.",
+            "A `jj` revset (a change id, a bookmark, `trunk()`, …) or `#N` naming another task, its workspace starts at, as its single parent; explicit overrides the fan-in of what the subtask inherits. Absent: the code its dependencies produced, by multi-parent `jj` merge, or the project's default base when none did.",
         }),
       ),
     }),
@@ -1182,10 +1190,13 @@ function runTools(
       "Say that you are done with this task, or that you cannot go on without the user. The " +
       "summary becomes a comment on the task and is posted in the conversation the task came " +
       "from, in your name, and the task moves to review for the user to accept. Deliver first: " +
-      "code as a pushed branch with a pull request (in the user's own checkout, commits or " +
-      "changes listed in the summary), anything else as an artifact on the task, a short answer " +
-      "in the summary itself; uncommitted or unpushed work is not delivered. The summary links " +
-      "the delivery, says what the user should check, and states any decision they have to make. " +
+      "code as a change sealed in the task's workspace (`jj commit`, which leaves it in `@-` " +
+      "with a stable change id and `@` blank, or `jj squash` on a rework), and the change id in " +
+      "the summary; anything else as an artifact on the task, a short answer in the summary " +
+      "itself. A push or a pull request is not part of delivery unless the project requires a " +
+      "remote push; work left unsealed in `@` is not delivered. The summary names the change id " +
+      "or the artifact, says what the user should check, and states any decision they have to " +
+      "make. " +
       "With blocked, say what you need instead. Call it when you are done: a run that stops " +
       "without it is reminded once, then fails. When the task is linked to a group, the result " +
       "is posted there; notify @-mentions other members of that group in it, who wake in the " +
