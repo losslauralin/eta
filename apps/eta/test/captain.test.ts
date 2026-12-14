@@ -689,27 +689,6 @@ describe("captain assignment", () => {
 });
 
 describe("captain controls", () => {
-  it("offers Captain the jj_megamerge tool beside its own", async () => {
-    const { w } = await captainWorld();
-    const direct = await w.host.product.captain.direct();
-    const tools = w.host.product.sessionHooks
-      .sessionTools({
-        meta: {
-          id: "captain-session",
-          createdAt: 0,
-          cwd: w.host.dataDir,
-          agentId: direct.agentId,
-          conversationId: direct.conversationId,
-        },
-        session: undefined as never,
-      })
-      .map((tool) => tool.name);
-    expect(tools).toContain("jj_megamerge");
-    // Its own tools are still there: the megamerge is added, nothing is replaced.
-    expect(tools).toContain("captain_list_tasks");
-    expect(tools).toContain("control_task");
-  });
-
   it("sets Captain's model through its own target and updates the open session", async () => {
     const { w } = await captainWorld();
     const direct = await w.host.product.captain.direct();

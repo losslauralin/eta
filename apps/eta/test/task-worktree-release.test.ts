@@ -1,7 +1,7 @@
 /**
  * A task's workspace, made and taken away: the thin seam `tasks/workspace.ts` over the `jj`
  * kernel, run against a real `jj` binary and a real `eta.sqlite` (the state of a workspace is
- * recorded there, and `removeWorktree` reads it to tell a track from an integration).
+ * recorded there, and `removeWorktree` reads it for the workspace's name).
  *
  * A `jj` workspace is not a git worktree: it is a working copy of its own inside the repository,
  * the task's change is one change id, and "clean" means `@` holds nothing but eta's own files.
@@ -76,7 +76,6 @@ describe("prepareWorktree", () => {
         ),
       ).toContain("true");
       expect(store.getTask("t7")).toMatchObject({
-        kind: "track",
         workspaceName: "eta-task-7",
         workspacePath: made.path,
       });

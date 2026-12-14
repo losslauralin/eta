@@ -644,9 +644,8 @@ const ARTIFACT_DELIVERY = [
 ].join("\n");
 
 /**
- * How the executor puts its result where the user can see it, by the kind of workspace and by
- * whether the change is sealed yet: `jj commit` on a first delivery, `jj squash` on a rework, and
- * the megamerge's own rules for an integration task (`./jj/prompts.ts`).
+ * How the executor puts its result where the user can see it, by whether the change is sealed
+ * yet: `jj commit` on a first delivery, `jj squash` on a rework (`./jj/prompts.ts`).
  */
 const delivering = (
   branch: string | null,
@@ -1912,10 +1911,10 @@ export class TaskRunner implements TaskRuns {
 
   /**
    * What the executor of a task in a workspace has not delivered yet when it reports the task done:
-   * unsealed work in `@`, an unclean megamerge above an integration workspace, or changes no remote
-   * has when the project requires a push. Only a note for `finish_task` to add to what it says (it
-   * never refuses), so a task in local mode, a run on another machine than the project's, a task no
-   * `jj` workspace is recorded for, and any failure to ask all give nothing.
+   * unsealed work in `@`, or changes no remote has when the project requires a push. Only a note for
+   * `finish_task` to add to what it says (it never refuses), so a task in local mode, a run on
+   * another machine than the project's, a task no `jj` workspace is recorded for, and any failure
+   * to ask all give nothing.
    */
   async undelivered(runId: string): Promise<string | undefined> {
     try {
@@ -1978,13 +1977,10 @@ export class TaskRunner implements TaskRuns {
     const state = this.#deps.jjStore?.getTask(taskId);
     if (state === undefined) return undefined;
     return {
-      kind: state.kind,
       workspaceName: state.workspaceName,
       workspacePath: state.workspacePath,
       baseChangeIds: state.baseChangeIds,
       headChangeId: state.headChangeId,
-      megamergeChangeId: state.megamergeChangeId,
-      megamergeOwnedByTask: state.megamergeOwnedByTask,
     };
   }
 
@@ -2728,10 +2724,6 @@ export class TaskRunner implements TaskRuns {
         root,
         taskId: task.id,
         title: task.title,
-        dependencyTaskIds: board
-          .graph()
-          .dependenciesOf(task.id)
-          .map((edge) => edge.dependsOnId),
         jjStore: this.#deps.jjStore,
       }).catch((error: unknown) => {
         if (why === undefined) throw error;
