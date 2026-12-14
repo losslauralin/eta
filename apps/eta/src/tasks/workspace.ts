@@ -44,8 +44,7 @@ const workspaceNameOf = (path: string): string => {
 
 /**
  * Take a task's workspace away once the task is finished, archived or deleted. Only a clean one
- * goes: uncommitted work, and an integration workspace with anything above its megamerge, is kept
- * where it is. Says what it did.
+ * goes: a workspace with uncommitted work is kept where it is. Says what it did.
  */
 export async function removeWorktree(
   transport: SshTransport,
@@ -54,7 +53,7 @@ export async function removeWorktree(
     path: string;
     /** The machine the workspace is on: it scopes the repository lock. */
     machineId: string;
-    /** The task the workspace belongs to; its recorded `jj` state says what kind it is. */
+    /** The task the workspace belongs to; its recorded `jj` state names the workspace. */
     taskId?: string | undefined;
     jjStore?: JjStore | undefined;
   },
@@ -63,19 +62,11 @@ export async function removeWorktree(
     input.taskId === undefined
       ? undefined
       : input.jjStore?.getTask(input.taskId);
-  const projectConfig =
-    recorded === undefined
-      ? undefined
-      : input.jjStore?.getProjectConfig(recorded.projectId, input.projectPath);
   return await removeJjWorkspace(transport, {
     machineId: input.machineId,
     projectPath: input.projectPath,
     workspacePath: input.path,
     workspaceName: recorded?.workspaceName ?? workspaceNameOf(input.path),
-    kind: recorded?.kind ?? "track",
-    megamergeChangeId: recorded?.megamergeChangeId ?? null,
-    megamergeOwnedByTask: recorded?.megamergeOwnedByTask ?? false,
-    projectMegamergeChangeId: projectConfig?.megamergeChangeId ?? null,
   });
 }
 
@@ -131,12 +122,10 @@ export async function prepareWorktree(
     taskId: string;
     title: string;
     /**
-     * The base the task named: `eta/task-<N>`, `megamerge[:<changeId>]`, a revset, or null for
-     * the project's own default base.
+     * The base the task named: `eta/task-<N>`, a revset, or null for the project's own default
+     * base.
      */
     base?: string | null | undefined;
-    /** The tasks this one waits for; two or more make it an integration task. */
-    dependencyTaskIds?: readonly string[] | undefined;
     jjStore?: JjStore | undefined;
   },
 ): Promise<Worktree> {
@@ -147,7 +136,6 @@ export async function prepareWorktree(
     root: input.root,
     task: { id: input.taskId, number: input.number, title: input.title },
     base: input.base ?? null,
-    dependencyTaskIds: input.dependencyTaskIds ?? [],
     jjStore: input.jjStore,
   });
   return {

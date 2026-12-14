@@ -2,8 +2,8 @@
  * Before an executor reports a task done, its result has to be where the user can see it. The
  * brief says how (`jj commit` on a first delivery, `jj squash` on a rework, and nothing pushed
  * unless the project asks for it); `finish_task` with in_review then looks at the workspace and
- * says what is still only in it (unsealed work in `@`, an unclean megamerge, changes no remote
- * has), without refusing anything. `jj` runs for real, in temporary repositories.
+ * says what is still only in it (unsealed work in `@`, changes no remote has), without refusing
+ * anything. `jj` runs for real, in temporary repositories.
  */
 import type { BoardTaskDetail } from "@eta/client-contracts";
 import type { Request } from "./support/models";
@@ -52,7 +52,6 @@ describe("what a workspace has not delivered", () => {
     await writeFile(join(repo, "b.txt"), "b");
     const found = await undelivered(transport, repo);
     expect(found).toMatchObject({
-      kind: "track",
       uncommitted: true,
       changes: 2,
       changed: ["a.txt", "b.txt"],
@@ -94,8 +93,6 @@ describe("what a workspace has not delivered", () => {
     const found = await jjUndelivered(transport, repo, {
       projectId: "p",
       defaultBaseRevset: "trunk()",
-      megamergeChangeId: null,
-      autoAttachToMegamerge: false,
       setupCommand: null,
       requireRemotePush: true,
       updatedAt: 0,

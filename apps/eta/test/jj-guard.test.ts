@@ -96,8 +96,8 @@ describe("no forbidden jj command", () => {
   it("does not run the user's stacking aliases", async () => {
     for (const path of await kernel()) {
       const source = await read(path);
-      // `restack` is the megamerge tool's own action name, so only the argument lists matter: a
-      // subcommand is what `runJj` is handed as the first word of its list.
+      // Only the argument lists matter: a subcommand is what `runJj` is handed as the first word of
+      // its list.
       const calls = source.matchAll(/runJj\([^;]*?\[\s*("[^"]*"\s*,\s*)?/g);
       for (const call of calls) {
         const first = /\[\s*"([^"]*)"/.exec(call[0])?.[1];
