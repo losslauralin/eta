@@ -1212,16 +1212,13 @@ function runTools(
     async execute(args) {
       try {
         const run = workingRun();
-        const status = args.status ?? "in_review";
-        const said = runner.submit(run.id, {
-          summary: args.summary,
-          status,
-          notify: args.notify,
-        });
-        // A soft check: the task is in review either way; the agent hears what is not out yet.
-        const note =
-          status === "in_review" ? await runner.undelivered(run.id) : undefined;
-        return text(note === undefined ? said : `${said}\n\n${note}`);
+        return text(
+          await runner.report(run.id, {
+            summary: args.summary,
+            status: args.status ?? "in_review",
+            notify: args.notify,
+          }),
+        );
       } catch (error) {
         return failure(error);
       }
