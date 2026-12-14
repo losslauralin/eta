@@ -16,6 +16,7 @@ import type { SshTransport } from "@eta/ssh";
 import type { ConversationStore } from "../conversations/store";
 import type { MachineRecord, MachineStore } from "../machines/store";
 import type { ProjectStore } from "../projects/store";
+import type { JjTaskDependency } from "./jj/lifecycle";
 import type { JjUndelivered } from "./jj/prompts";
 import type { JjStore } from "./jj/store";
 import type { WorkspaceChoice } from "./tools";
@@ -67,6 +68,9 @@ export async function removeWorktree(
     projectPath: input.projectPath,
     workspacePath: input.path,
     workspaceName: recorded?.workspaceName ?? workspaceNameOf(input.path),
+    ...(recorded === undefined
+      ? {}
+      : { baseChangeIds: recorded.baseChangeIds }),
   });
 }
 
@@ -104,6 +108,8 @@ export interface Worktree {
   /** Where the session works: the workspace's root, or the same subdirectory the project is in. */
   cwd: string;
   branch: string;
+  /** The paths `@` starts conflicted at, when the parents could not be merged cleanly. */
+  conflictFiles: string[];
 }
 
 /**
@@ -126,6 +132,10 @@ export async function prepareWorktree(
      * base.
      */
     base?: string | null | undefined;
+    /** The tasks it depends on in its project: their changes are the workspace's parents. */
+    dependencies?: readonly JjTaskDependency[] | undefined;
+    /** A rerun starts over: its workspace is cut from the latest parents and old work dropped. */
+    isRerun?: boolean | undefined;
     jjStore?: JjStore | undefined;
   },
 ): Promise<Worktree> {
@@ -136,12 +146,15 @@ export async function prepareWorktree(
     root: input.root,
     task: { id: input.taskId, number: input.number, title: input.title },
     base: input.base ?? null,
+    dependencies: input.dependencies,
+    isRerun: input.isRerun,
     jjStore: input.jjStore,
   });
   return {
     path: prepared.path,
     cwd: prepared.cwd,
     branch: prepared.branch ?? branchOf(input.number),
+    conflictFiles: prepared.conflictFiles,
   };
 }
 

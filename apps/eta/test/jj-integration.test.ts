@@ -9,6 +9,8 @@
  * The storage tests are the exception: they need no `jj` and always run.
  */
 import type { Database } from "bun:sqlite";
+import type { JjDownstreamNews } from "../src/tasks/jj/lifecycle";
+import type { JjRevision } from "../src/tasks/jj/primitives";
 import type { JjPromptState } from "../src/tasks/jj/prompts";
 import { execFileSync } from "node:child_process";
 import { existsSync } from "node:fs";
@@ -33,6 +35,7 @@ import {
 import {
   jjHead,
   prepareJjWorkspace,
+  resolveTaskParents,
   settleJjTaskOnReview,
 } from "../src/tasks/jj/lifecycle";
 import {
@@ -40,14 +43,24 @@ import {
   findJjPrefix,
   findJjRoot,
   forgetWorkspace,
+  headsOf,
   inspectStatus,
   listChangedFiles,
+  lookupChanges,
+  readChangedPaths,
+  readConflictFiles,
   readRevisions,
   readWorkingCopy,
   resolveEffectiveBase,
   runJj,
+  singleRevision,
 } from "../src/tasks/jj/primitives";
-import { jjDelivering, jjWorkingIn } from "../src/tasks/jj/prompts";
+import {
+  jjConflicts,
+  jjDelivering,
+  jjStaleDownstreamNote,
+  jjWorkingIn,
+} from "../src/tasks/jj/prompts";
 import { DEFAULT_JJ_PROJECT_CONFIG, JjStore } from "../src/tasks/jj/store";
 import { tempDir } from "./support/host";
 
@@ -130,6 +143,12 @@ async function prepare(input: {
   number: number;
   title?: string;
   base?: string | null;
+  dependencies?: readonly {
+    taskId: string;
+    number: number;
+    status: "in_review" | "done";
+  }[];
+  isRerun?: boolean;
 }) {
   return await prepareJjWorkspace(transport, {
     machineId,
@@ -142,9 +161,72 @@ async function prepare(input: {
       title: input.title ?? `task ${input.number}`,
     },
     base: input.base ?? null,
+    dependencies: input.dependencies,
+    isRerun: input.isRerun,
     jjStore: input.store,
   });
 }
+
+/** A task row as an earlier run would have left it, for the dependency the parents are built from. */
+function recordTask(
+  store: JjStore,
+  number: number,
+  headChangeId: string | null,
+  base: { changeIds?: string[]; commitIds?: string[] } = {},
+): void {
+  store.upsertTask({
+    taskId: `t${number}`,
+    projectId,
+    machineId,
+    taskNumber: number,
+    workspaceName: `eta-task-${number}`,
+    workspacePath: `/w/task-${number}`,
+    baseChangeIds: base.changeIds ?? [],
+    baseCommitIds: base.commitIds ?? [],
+    headChangeId,
+    headCommitId: null,
+  });
+}
+
+/** A commit on `base` that writes one file, sealed; the commit is returned. */
+async function branchFile(
+  repo: string,
+  base: string,
+  path: string,
+  content: string,
+  message: string,
+): Promise<JjRevision> {
+  await runJj(transport, repo, ["new", base]);
+  await writeFile(join(repo, path), content);
+  await runJj(transport, repo, ["commit", "-m", message]);
+  const [head] = await readRevisions(transport, repo, "@-");
+  if (head === undefined)
+    throw new Error("jj reported no commit after `jj commit`");
+  return head;
+}
+
+/** A repository whose default base is `main`, and a store that knows it. */
+async function basedRepo(): Promise<{
+  repo: string;
+  store: JjStore;
+  root: string;
+  m0: JjRevision;
+}> {
+  const repo = await jjRepo();
+  const m0 = await commitFile(repo, "README.md", "base\n", "M0");
+  await runJj(transport, repo, [
+    "bookmark",
+    "create",
+    "main",
+    "-r",
+    m0.changeId,
+  ]);
+  const { store } = await openStore();
+  store.upsertProjectConfig({ projectId, defaultBaseRevset: "main" });
+  return { repo, store, root: await tempDir("eta-jj-data-"), m0 };
+}
+
+const sorted = (ids: readonly string[]): string[] => [...ids].sort();
 
 const state: JjPromptState = {
   workspaceName: "eta-task-1",
@@ -165,6 +247,7 @@ describe("the jj modules", () => {
       "primitives.ts",
       "prompts.ts",
       "store.ts",
+      "wrapper.ts",
     ]);
     for (const file of files) {
       const source = await readFile(join(dir, file), "utf8");
@@ -225,8 +308,23 @@ describe("the jj modules", () => {
     expect(first).toContain('jj commit -m "<concise summary>"');
     expect(first).toContain("`@-`");
     const rework = jjDelivering("eta/task-1", false, true, state);
-    expect(rework).toContain("jj squash");
+    expect(rework).toContain("jj squash -- ~.eta");
     expect(rework).toContain("keeps the change id");
+    // A merge that conflicted says which paths, and that the resolution is its own change.
+    const conflicts = jjConflicts(["f.txt", "pkg/a.ts"]);
+    expect(conflicts).toContain("`f.txt`");
+    expect(conflicts).toContain("`pkg/a.ts`");
+    expect(conflicts).toContain("jj resolve --list");
+    expect(conflicts).toContain("`jj new`");
+    // A downstream left alone is told how to look, not how eta will fix it.
+    const news = jjStaleDownstreamNote({
+      taskNumber: 4,
+      workspacePath: "/w/task-4",
+      upstreamChangeId: "abc",
+    });
+    expect(news).toContain("#4");
+    expect(news).toContain("jj evolog");
+    expect(news).toContain("divergent()");
     for (const text of [first, rework]) {
       expect(text).toContain("Never run a bare `git` command");
       expect(text).toContain("Never rewrite history repo-wide");
@@ -313,11 +411,13 @@ describe("option C storage in eta.sqlite", () => {
       workspaceName: "eta-task-1",
       workspacePath: "/w/task-1",
       baseChangeIds: ["c1"],
+      baseCommitIds: ["k1b"],
       headChangeId: "h1",
       headCommitId: "k1",
     });
     expect(written).toMatchObject({
       baseChangeIds: ["c1"],
+      baseCommitIds: ["k1b"],
       headChangeId: "h1",
       headCommitId: "k1",
       uncommittedWorkingCopy: false,
@@ -343,6 +443,42 @@ describe("option C storage in eta.sqlite", () => {
     expect(store.getTask("t1")).toBeUndefined();
   });
 
+  it("adds base_commit_ids_json to a table an earlier build made, once", async () => {
+    const dataDir = await tempDir("eta-jj-store-");
+    const db = openDatabase(databasePath(dataDir));
+    databases.push(db);
+    applyMigrations(db, loadMigrations());
+    // The table as an earlier build left it: no fingerprint column, and a row already in it.
+    db.exec(`CREATE TABLE eta_jj_task (
+      task_id TEXT PRIMARY KEY,
+      project_id TEXT NOT NULL,
+      machine_id TEXT NOT NULL,
+      task_number INTEGER NOT NULL,
+      workspace_name TEXT NOT NULL,
+      workspace_path TEXT NOT NULL,
+      base_change_ids_json TEXT NOT NULL DEFAULT '[]',
+      head_change_id TEXT,
+      head_commit_id TEXT,
+      uncommitted_working_copy INTEGER NOT NULL DEFAULT 0,
+      has_conflict INTEGER NOT NULL DEFAULT 0,
+      updated_at INTEGER NOT NULL
+    )`);
+    db.exec(
+      `INSERT INTO eta_jj_task (task_id, project_id, machine_id, task_number, workspace_name, workspace_path, base_change_ids_json, updated_at)
+       VALUES ('t1', 'p1', 'm1', 1, 'eta-task-1', '/w/1', '["c1"]', 1)`,
+    );
+    const store = new JjStore(db);
+    // Opening it again is not a second ALTER: the column is there, and the old row keeps its value.
+    const again = new JjStore(db);
+    expect(again.getTask("t1")).toMatchObject({
+      baseChangeIds: ["c1"],
+      baseCommitIds: [],
+    });
+    expect(store.tasksOnProject("p1").map((task) => task.taskId)).toEqual([
+      "t1",
+    ]);
+  });
+
   it("survives VACUUM INTO, keeps foreign keys clean and sweeps orphans", async () => {
     const { db, store, dataDir } = await openStore();
     db.exec(
@@ -363,6 +499,7 @@ describe("option C storage in eta.sqlite", () => {
       workspaceName: "eta-task-1",
       workspacePath: "/w/task-1",
       baseChangeIds: [],
+      baseCommitIds: [],
       headChangeId: null,
       headCommitId: null,
     });
@@ -655,5 +792,530 @@ jjSuite(`the jj kernel (${jjVersion ?? "no jj"})`, () => {
     const changed = await listChangedFiles(transport, prepared.path);
     expect(changed).toContain("pkg/app/extra.ts");
     expect(changed).not.toContain(".eta/MEMORY.md");
+  });
+
+  describe("the parents of a task with mixed dependencies", () => {
+    it("takes the code dependencies only, and never pulls the mainline in for a research or suggestion dependency", async () => {
+      const { repo, store, m0 } = await basedRepo();
+      const a = await branchFile(repo, m0.changeId, "a.ts", "a\n", "A");
+      // The mainline moves on while A is in review: unrelated work nobody asked this task to have.
+      const moved = await branchFile(
+        repo,
+        m0.changeId,
+        "other.ts",
+        "o\n",
+        "other",
+      );
+      await runJj(transport, repo, [
+        "bookmark",
+        "move",
+        "main",
+        "--to",
+        moved.changeId,
+      ]);
+      recordTask(store, 1, a.changeId);
+      recordTask(store, 2, null);
+      recordTask(store, 3, null);
+
+      const parents = await resolveTaskParents(transport, {
+        projectPath: repo,
+        projectId,
+        projectConfig: store.getProjectConfig(projectId),
+        dependencies: [
+          { taskId: "t1", number: 1, status: "in_review" },
+          { taskId: "t2", number: 2, status: "done" },
+          { taskId: "t3", number: 3, status: "done" },
+        ],
+        jjStore: store,
+      });
+      expect(parents.baseChangeIds).toEqual([a.changeId]);
+      expect(parents.baseCommitIds).toEqual([a.commitId]);
+    });
+
+    it("takes both an already merged dependency and one still in review, from the baseline and the change", async () => {
+      const { repo, store, m0 } = await basedRepo();
+      const a = await branchFile(repo, m0.changeId, "a.ts", "a\n", "A");
+      const b = await branchFile(repo, m0.changeId, "b.ts", "b\n", "B");
+      // A was merged into the mainline: a commit with its content, and its own change dropped.
+      await runJj(transport, repo, ["new", m0.changeId]);
+      await writeFile(join(repo, "a.ts"), "a\n");
+      await runJj(transport, repo, ["commit", "-m", "merge A"]);
+      const [merged] = await readRevisions(transport, repo, "@-");
+      await runJj(transport, repo, [
+        "bookmark",
+        "move",
+        "main",
+        "--to",
+        merged!.changeId,
+      ]);
+      await runJj(transport, repo, ["abandon", a.changeId]);
+      recordTask(store, 1, a.changeId);
+      recordTask(store, 2, b.changeId);
+      recordTask(store, 3, null);
+
+      const dependencies = [
+        { taskId: "t1", number: 1, status: "done" as const },
+        { taskId: "t2", number: 2, status: "in_review" as const },
+        { taskId: "t3", number: 3, status: "done" as const },
+      ];
+      const parents = await resolveTaskParents(transport, {
+        projectPath: repo,
+        projectId,
+        projectConfig: store.getProjectConfig(projectId),
+        dependencies,
+        jjStore: store,
+      });
+      expect(sorted(parents.baseChangeIds)).toEqual(
+        sorted([merged!.changeId, b.changeId]),
+      );
+
+      // And the workspace really has both sides of it: one file from each parent.
+      const prepared = await prepare({
+        repo,
+        root: await tempDir("eta-jj-data-"),
+        store,
+        number: 4,
+        dependencies,
+      });
+      expect(existsSync(join(prepared.path, "a.ts"))).toBe(true);
+      expect(existsSync(join(prepared.path, "b.ts"))).toBe(true);
+      expect(sorted(prepared.baseChangeIds)).toEqual(
+        sorted([merged!.changeId, b.changeId]),
+      );
+    });
+
+    it("keeps a done dependency that was reviewed but never merged into the baseline", async () => {
+      const { repo, store, m0 } = await basedRepo();
+      const a = await branchFile(repo, m0.changeId, "a.ts", "a\n", "A");
+      recordTask(store, 1, a.changeId);
+      recordTask(store, 2, null);
+
+      const parents = await resolveTaskParents(transport, {
+        projectPath: repo,
+        projectId,
+        projectConfig: store.getProjectConfig(projectId),
+        dependencies: [
+          { taskId: "t1", number: 1, status: "done" },
+          { taskId: "t2", number: 2, status: "done" },
+        ],
+        jjStore: store,
+      });
+      // `heads(a | main)` is A: the baseline is its ancestor, so both are in and one comes out.
+      expect(parents.baseChangeIds).toEqual([a.changeId]);
+    });
+
+    it("starts from the baseline alone when no dependency produced code, and dedupes a chain", async () => {
+      const { repo, store, m0 } = await basedRepo();
+      recordTask(store, 1, null);
+      recordTask(store, 2, null);
+      const none = await resolveTaskParents(transport, {
+        projectPath: repo,
+        projectId,
+        projectConfig: store.getProjectConfig(projectId),
+        dependencies: [
+          { taskId: "t1", number: 1, status: "done" },
+          { taskId: "t2", number: 2, status: "in_review" },
+        ],
+        jjStore: store,
+      });
+      expect(none.baseChangeIds).toEqual([m0.changeId]);
+
+      const a = await branchFile(repo, m0.changeId, "a.ts", "a\n", "A");
+      const b = await branchFile(repo, a.changeId, "b.ts", "b\n", "B");
+      recordTask(store, 3, a.changeId);
+      recordTask(store, 4, b.changeId);
+      const chain = await resolveTaskParents(transport, {
+        projectPath: repo,
+        projectId,
+        projectConfig: store.getProjectConfig(projectId),
+        dependencies: [
+          { taskId: "t3", number: 3, status: "in_review" },
+          { taskId: "t4", number: 4, status: "in_review" },
+        ],
+        jjStore: store,
+      });
+      expect(chain.baseChangeIds).toEqual([b.changeId]);
+    });
+
+    it("lets a named base be the escape hatch, whatever the dependencies produced", async () => {
+      const { repo, store, m0 } = await basedRepo();
+      const a = await branchFile(repo, m0.changeId, "a.ts", "a\n", "A");
+      recordTask(store, 1, a.changeId);
+      const parents = await resolveTaskParents(transport, {
+        projectPath: repo,
+        projectId,
+        projectConfig: store.getProjectConfig(projectId),
+        base: "main",
+        dependencies: [{ taskId: "t1", number: 1, status: "in_review" }],
+        jjStore: store,
+      });
+      expect(parents.baseChangeIds).toEqual([m0.changeId]);
+    });
+
+    it("refuses a divergent dependency, a missing live one and an empty revset, instead of guessing", async () => {
+      const { repo, store, m0 } = await basedRepo();
+      const a = await branchFile(repo, m0.changeId, "a.ts", "a\n", "A");
+      // Two commits for one change id, as a concurrent rewrite leaves them.
+      const op = await shell(
+        `cd ${q(repo)} && jj op log --no-graph -T 'id ++ "\\n"' | head -1`,
+      );
+      await runJj(transport, repo, ["describe", a.changeId, "-m", "one"]);
+      await runJj(transport, repo, [
+        "--at-op",
+        op,
+        "describe",
+        a.changeId,
+        "-m",
+        "two",
+      ]);
+      recordTask(store, 1, a.changeId);
+      const lookup = await lookupChanges(transport, repo, [a.changeId], {
+        ignoreWorkingCopy: true,
+      });
+      expect(lookup.divergent).toEqual([a.changeId]);
+
+      await expect(
+        resolveTaskParents(transport, {
+          projectPath: repo,
+          projectId,
+          projectConfig: store.getProjectConfig(projectId),
+          dependencies: [{ taskId: "t1", number: 1, status: "in_review" }],
+          jjStore: store,
+        }),
+      ).rejects.toThrow(/divergent/);
+
+      // A live dependency whose change is gone is an error, not a silent skip.
+      const { repo: other, store: otherStore } = await basedRepo();
+      recordTask(otherStore, 1, "kkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkk");
+      await expect(
+        resolveTaskParents(transport, {
+          projectPath: other,
+          projectId,
+          projectConfig: otherStore.getProjectConfig(projectId),
+          dependencies: [{ taskId: "t1", number: 1, status: "in_review" }],
+          jjStore: otherStore,
+        }),
+      ).rejects.toThrow(/no commit carries/);
+
+      // An empty revset and a base that names nothing say so.
+      await expect(
+        headsOf(
+          transport,
+          other,
+          ['present(change_id("kkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkk"))'],
+          { ignoreWorkingCopy: true },
+        ),
+      ).rejects.toThrow(/is empty/);
+      await expect(
+        resolveTaskParents(transport, {
+          projectPath: other,
+          projectId,
+          projectConfig: otherStore.getProjectConfig(projectId),
+          base: "no-such-revset",
+          jjStore: otherStore,
+        }),
+      ).rejects.toThrow(/cannot be used/);
+      await expect(
+        singleRevision(transport, other, "no-such-revset", {
+          ignoreWorkingCopy: true,
+        }),
+      ).rejects.toThrow();
+    });
+  });
+
+  describe("settling what a workspace produced", () => {
+    it("starts from a conflicting merge of its parents, and takes the resolution and the work as one result", async () => {
+      const { repo, store, m0 } = await basedRepo();
+      const a = await branchFile(repo, m0.changeId, "f.txt", "a\n", "A");
+      const b = await branchFile(repo, m0.changeId, "f.txt", "b\n", "B");
+      recordTask(store, 1, a.changeId);
+      recordTask(store, 2, b.changeId);
+      const dependencies = [
+        { taskId: "t1", number: 1, status: "in_review" as const },
+        { taskId: "t2", number: 2, status: "in_review" as const },
+      ];
+      const prepared = await prepare({
+        repo,
+        root: await tempDir("eta-jj-data-"),
+        store,
+        number: 3,
+        dependencies,
+      });
+      expect(sorted(prepared.baseChangeIds)).toEqual(
+        sorted([a.changeId, b.changeId]),
+      );
+      expect(prepared.conflictFiles).toEqual(["f.txt"]);
+      expect((await inspectStatus(transport, prepared.path)).hasConflict).toBe(
+        true,
+      );
+      expect(store.getTask("t3")?.hasConflict).toBe(true);
+
+      // Resolve in `@`, check it, layer a clean change on it, then write the task's work.
+      await writeFile(join(prepared.path, "f.txt"), "both\n");
+      expect(await readConflictFiles(transport, prepared.path)).toEqual([]);
+      await runJj(transport, prepared.path, ["new"]);
+      const [resolution] = await readRevisions(transport, prepared.path, "@-");
+      await writeFile(join(prepared.path, "feature.ts"), "export {};\n");
+      await runJj(transport, prepared.path, ["commit", "-m", "the work"]);
+      // eta's own memory arrives where the session works, after the work was sealed.
+      await mkdir(join(prepared.path, ".eta"), { recursive: true });
+      await writeFile(join(prepared.path, ".eta", "MEMORY.md"), "# memory\n");
+
+      const captured = await captureTaskRevision(transport, prepared.path, {
+        baseChangeIds: prepared.baseChangeIds,
+      });
+      expect(captured.head?.description).toBe("the work");
+      expect(captured.headParentChangeIds).toEqual([resolution!.changeId]);
+      expect(captured.uncommittedWorkingCopy).toBe(false);
+      expect(captured.conflictFiles).toEqual([]);
+      // The resolution is its own change, and holds no `.eta/` and none of the work.
+      expect(
+        await readChangedPaths(transport, prepared.path, resolution!.changeId),
+      ).toEqual(new Map([[resolution!.changeId, ["f.txt"]]]));
+
+      const settled = await settleJjTaskOnReview({
+        transport,
+        jjStore: store,
+        taskId: "t3",
+      });
+      expect(settled.state.headChangeId).toBe(captured.head?.changeId);
+      expect(settled.state.headCommitId).toBe(captured.head?.commitId);
+      expect(settled.state.hasConflict).toBe(false);
+      expect(settled.note).toBeUndefined();
+    });
+
+    it("never repairs a running downstream's workspace, and tells it instead", async () => {
+      const { repo, store, m0 } = await basedRepo();
+      const one = await prepare({
+        repo,
+        root: await tempDir("eta-jj-data-"),
+        store,
+        number: 1,
+      });
+      expect(one.baseChangeIds).toEqual([m0.changeId]);
+      await commitFile(one.path, "base.ts", "export const one = 1;\n", "one");
+      const first = await settleJjTaskOnReview({
+        transport,
+        jjStore: store,
+        taskId: "t1",
+      });
+      const head = first.state.headChangeId!;
+      const headCommit = first.state.headCommitId!;
+
+      const dependencies = [
+        { taskId: "t1", number: 1, status: "in_review" as const },
+      ];
+      recordTask(store, 2, null, {
+        changeIds: [head],
+        commitIds: [headCommit],
+      });
+      const running = await prepare({
+        repo,
+        root: await tempDir("eta-jj-data-"),
+        store,
+        number: 2,
+        dependencies,
+      });
+      expect(running.baseChangeIds).toEqual([head]);
+      await writeFile(
+        join(running.path, "mine.ts"),
+        "export const mine = 1;\n",
+      );
+      const before = (
+        await readRevisions(transport, running.path, "@", {
+          ignoreWorkingCopy: true,
+        })
+      )[0]!;
+
+      recordTask(store, 3, null, {
+        changeIds: [head],
+        commitIds: [headCommit],
+      });
+      const idle = await prepare({
+        repo,
+        root: await tempDir("eta-jj-data-"),
+        store,
+        number: 3,
+        dependencies,
+      });
+
+      // The upstream reworks its change in place: same change id, new commit id.
+      await writeFile(join(one.path, "base.ts"), "export const one = 2;\n");
+      await runJj(transport, one.path, ["squash"]);
+      const news: JjDownstreamNews[] = [];
+      const settled = await settleJjTaskOnReview({
+        transport,
+        jjStore: store,
+        taskId: "t1",
+        downstream: [
+          {
+            taskId: "t2",
+            taskNumber: 2,
+            workspacePath: running.path,
+            status: "in_progress",
+          },
+          {
+            taskId: "t3",
+            taskNumber: 3,
+            workspacePath: idle.path,
+            status: "in_review",
+          },
+        ],
+        notifyDownstream: (item) => {
+          news.push(item);
+        },
+      });
+      expect(settled.state.headCommitId).not.toBe(headCommit);
+      // The running one was left alone and told; the reviewed one was refreshed.
+      expect(settled.stale.map((item) => [item.taskId, item.status])).toEqual([
+        ["t2", "in_progress"],
+      ]);
+      expect(settled.refreshed).toEqual(["t3"]);
+      // One note for the running one whose workspace was left alone, one for the reviewed one
+      // whose workspace was refreshed under its result.
+      expect(news.map((item) => [item.taskId, item.status])).toEqual([
+        ["t2", "in_progress"],
+        ["t3", "in_review"],
+      ]);
+      expect(news[0]!.note).toContain("jj evolog");
+      expect(news[1]!.note).toContain("jj diff -r @-");
+
+      // Its disk is untouched: what it had written was never snapshotted into a commit, and its
+      // working copy was not repaired (`jj` moves the commit it records for a stale workspace, but
+      // nothing here accepted that for it).
+      const after = (
+        await readRevisions(transport, running.path, "@", {
+          ignoreWorkingCopy: true,
+        })
+      )[0]!;
+      expect(after.changeId).toBe(before.changeId);
+      expect(after.empty).toBe(true);
+      expect(await readFile(join(running.path, "mine.ts"), "utf8")).toBe(
+        "export const mine = 1;\n",
+      );
+      const stale = await transport.run(`cd ${q(running.path)} && jj status`);
+      expect(stale.code).not.toBe(0);
+      expect(stale.stderr).toMatch(/stale/i);
+      // Its recorded base fingerprint still names the commit it was built on.
+      expect(store.getTask("t2")?.baseCommitIds).toEqual([headCommit]);
+
+      // The reviewed workspace is not running, so it was refreshed and has the new content.
+      expect(await inspectStatus(transport, idle.path)).toMatchObject({
+        clean: true,
+      });
+      expect(await readFile(join(idle.path, "base.ts"), "utf8")).toBe(
+        "export const one = 2;\n",
+      );
+    });
+  });
+
+  describe("rerun", () => {
+    it("cuts the workspace from the latest parents and drops the old work nothing sits on", async () => {
+      const { repo, store, m0, root } = await basedRepo();
+      const prepared = await prepare({ repo, root, store, number: 1 });
+      const old = await commitFile(
+        prepared.path,
+        "work.ts",
+        "export const work = 1;\n",
+        "work",
+      );
+      const settled = await settleJjTaskOnReview({
+        transport,
+        jjStore: store,
+        taskId: "t1",
+      });
+      expect(settled.state.headChangeId).toBe(old.changeId);
+
+      const again = await prepare({
+        repo,
+        root,
+        store,
+        number: 1,
+        isRerun: true,
+      });
+      expect(again.baseChangeIds).toEqual([m0.changeId]);
+      expect(
+        (await readWorkingCopy(transport, prepared.path))?.parentChangeIds,
+      ).toEqual([m0.changeId]);
+      expect(store.getTask("t1")).toMatchObject({
+        baseChangeIds: [m0.changeId],
+        baseCommitIds: [m0.commitId],
+      });
+      // The old change is gone, from the store's view and from the repository.
+      expect(
+        (await lookupChanges(transport, repo, [old.changeId])).missing,
+      ).toEqual([old.changeId]);
+      expect(
+        (await readRevisions(transport, prepared.path, "all()")).some(
+          (revision) => revision.changeId === old.changeId,
+        ),
+      ).toBe(false);
+    });
+
+    it("keeps the old work when another task's workspace is built on it", async () => {
+      const { repo, store, root } = await basedRepo();
+      const prepared = await prepare({ repo, root, store, number: 1 });
+      const old = await commitFile(
+        prepared.path,
+        "work.ts",
+        "export const work = 1;\n",
+        "work",
+      );
+      await settleJjTaskOnReview({ transport, jjStore: store, taskId: "t1" });
+      recordTask(store, 2, null, { changeIds: [old.changeId] });
+
+      await prepare({
+        repo,
+        root,
+        store,
+        number: 1,
+        isRerun: true,
+      });
+      expect(
+        (await lookupChanges(transport, repo, [old.changeId])).missing,
+      ).toEqual([]);
+    });
+  });
+
+  it("reads the project's checkout without snapshotting it into the commit graph", async () => {
+    const { repo, store, m0 } = await basedRepo();
+    const a = await branchFile(repo, m0.changeId, "a.ts", "a\n", "A");
+    recordTask(store, 1, a.changeId);
+    // What the user has on disk and has not committed.
+    await writeFile(join(repo, "unsaved.txt"), "not committed\n");
+    const before = (
+      await readRevisions(transport, repo, "@", { ignoreWorkingCopy: true })
+    )[0]!;
+    const countBefore = (
+      await readRevisions(transport, repo, "all()", { ignoreWorkingCopy: true })
+    ).length;
+
+    await resolveTaskParents(transport, {
+      projectPath: repo,
+      projectId,
+      projectConfig: store.getProjectConfig(projectId),
+      dependencies: [{ taskId: "t1", number: 1, status: "in_review" }],
+      jjStore: store,
+    });
+    await resolveEffectiveBase(transport, repo, "trunk()", {
+      ignoreWorkingCopy: true,
+    });
+
+    const after = (
+      await readRevisions(transport, repo, "@", { ignoreWorkingCopy: true })
+    )[0]!;
+    expect(after.commitId).toBe(before.commitId);
+    expect(
+      (
+        await readRevisions(transport, repo, "all()", {
+          ignoreWorkingCopy: true,
+        })
+      ).length,
+    ).toBe(countBefore);
+
+    // The control: the same read without the flag is what a snapshot looks like, and it is what
+    // every query would have done to the user's checkout.
+    const snapshotted = (await readRevisions(transport, repo, "@"))[0]!;
+    expect(snapshotted.commitId).not.toBe(before.commitId);
   });
 });
