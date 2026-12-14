@@ -51,6 +51,11 @@ export interface JjTaskState {
   workspacePath: string;
   /** The changes the workspace's `@` was positioned on when it was made. */
   baseChangeIds: string[];
+  /**
+   * The commit ids those base changes had when the workspace was made: the fingerprint an upstream
+   * rewrite moves, which is what tells a workspace its base is no longer what it was cut from.
+   */
+  baseCommitIds: string[];
   headChangeId: string | null;
   headCommitId: string | null;
   /** The last settle found non-empty edits left in `@`. */
@@ -87,8 +92,8 @@ const PROJECT_COLUMNS = `project_id, default_base_revset, setup_command, require
   updated_at`;
 
 const TASK_COLUMNS = `task_id, project_id, machine_id, task_number, workspace_name, workspace_path,
-  base_change_ids_json, head_change_id, head_commit_id, uncommitted_working_copy, has_conflict,
-  updated_at`;
+  base_change_ids_json, base_commit_ids_json, head_change_id, head_commit_id,
+  uncommitted_working_copy, has_conflict, updated_at`;
 
 interface ProjectRow {
   project_id: string;
@@ -106,6 +111,7 @@ interface TaskRow {
   workspace_name: string;
   workspace_path: string;
   base_change_ids_json: string;
+  base_commit_ids_json: string;
   head_change_id: string | null;
   head_commit_id: string | null;
   uncommitted_working_copy: number;
@@ -142,6 +148,7 @@ const taskOf = (row: TaskRow): JjTaskState => ({
   workspaceName: row.workspace_name,
   workspacePath: row.workspace_path,
   baseChangeIds: changeIdsOf(row.base_change_ids_json),
+  baseCommitIds: changeIdsOf(row.base_commit_ids_json),
   headChangeId: row.head_change_id,
   headCommitId: row.head_commit_id,
   uncommittedWorkingCopy: row.uncommitted_working_copy === 1,
@@ -230,6 +237,7 @@ const SCHEMA = [
     workspace_name TEXT NOT NULL,
     workspace_path TEXT NOT NULL,
     base_change_ids_json TEXT NOT NULL DEFAULT '[]',
+    base_commit_ids_json TEXT NOT NULL DEFAULT '[]',
     head_change_id TEXT,
     head_commit_id TEXT,
     uncommitted_working_copy INTEGER NOT NULL DEFAULT 0,
@@ -246,6 +254,24 @@ export class JjStore {
   constructor(db: Database) {
     this.#db = db;
     for (const statement of SCHEMA) db.exec(statement);
+    this.#addMissingColumns();
+  }
+
+  /**
+   * Brings a table made by an earlier build up to the columns this one reads.
+   *
+   * The tables are created outside `migrations/` (Option C), so there is no migration to append:
+   * the store itself adds what is missing, once, and a row that predates a column keeps its default.
+   */
+  #addMissingColumns(): void {
+    const columns = this.#db
+      .query<{ name: string }, []>("PRAGMA table_info(eta_jj_task)")
+      .all()
+      .map((row) => row.name);
+    if (!columns.includes("base_commit_ids_json"))
+      this.#db.exec(
+        "ALTER TABLE eta_jj_task ADD COLUMN base_commit_ids_json TEXT NOT NULL DEFAULT '[]'",
+      );
   }
 
   /** True when the upstream table exists; a database before migrations has neither. */
@@ -361,6 +387,16 @@ export class JjStore {
     return row === null ? undefined : taskOf(row);
   }
 
+  /** Every recorded workspace of a project: what a rerun consults before it drops old commits. */
+  tasksOnProject(projectId: string): JjTaskState[] {
+    return this.#db
+      .query<TaskRow, [string]>(
+        `SELECT ${TASK_COLUMNS} FROM eta_jj_task WHERE project_id = ?`,
+      )
+      .all(projectId)
+      .map(taskOf);
+  }
+
   /** Writes a task's workspace state, keeping the last settle's findings unless they are given. */
   upsertTask(input: JjTaskStateInput): JjTaskState {
     const current = this.getTask(input.taskId);
@@ -384,6 +420,7 @@ export class JjStore {
           string,
           string,
           string,
+          string,
           string | null,
           string | null,
           number,
@@ -392,7 +429,7 @@ export class JjStore {
         ]
       >(
         `INSERT INTO eta_jj_task (${TASK_COLUMNS})
-         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
          ON CONFLICT (task_id) DO UPDATE SET
            project_id = excluded.project_id,
            machine_id = excluded.machine_id,
@@ -400,6 +437,7 @@ export class JjStore {
            workspace_name = excluded.workspace_name,
            workspace_path = excluded.workspace_path,
            base_change_ids_json = excluded.base_change_ids_json,
+           base_commit_ids_json = excluded.base_commit_ids_json,
            head_change_id = excluded.head_change_id,
            head_commit_id = excluded.head_commit_id,
            uncommitted_working_copy = excluded.uncommitted_working_copy,
@@ -414,6 +452,7 @@ export class JjStore {
         next.workspaceName,
         next.workspacePath,
         JSON.stringify(next.baseChangeIds),
+        JSON.stringify(next.baseCommitIds),
         next.headChangeId,
         next.headCommitId,
         next.uncommittedWorkingCopy ? 1 : 0,
