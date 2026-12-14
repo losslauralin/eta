@@ -81,9 +81,9 @@ import type { Timeline } from "../conversations/timeline";
 import type { MachineRecord, MachineStore } from "../machines/store";
 import type { ProjectStore } from "../projects/store";
 import type { TaskBoard, TaskRuns, TaskRunState } from "./board";
-import type { JjDownstreamWorkspace } from "./jj/lifecycle";
+import type { JjDownstreamWorkspace, JjTaskDependency } from "./jj/lifecycle";
 import type { JjPromptState } from "./jj/prompts";
-import type { JjProjectConfig, JjStore, JjTaskState } from "./jj/store";
+import type { JjProjectConfig, JjStore } from "./jj/store";
 import type { RunRecord, TaskRunStore } from "./runs";
 import type { TaskRecord, TaskStore } from "./store";
 import type { TaskUsageStore } from "./usage";
@@ -107,7 +107,14 @@ import {
   linkedGroup,
 } from "./group-wake";
 import { jjHead, settleJjTaskOnReview } from "./jj/lifecycle";
-import { jjDelivering, jjUndeliveredNote, jjWorkingIn } from "./jj/prompts";
+import { JjWorkspaceError } from "./jj/primitives";
+import {
+  jjConflicts,
+  jjDelivering,
+  jjUndeliveredNote,
+  jjUpstreamNotice,
+  jjWorkingIn,
+} from "./jj/prompts";
 import { workable } from "./status";
 import { executorOf } from "./store";
 import {
@@ -1941,16 +1948,44 @@ export class TaskRunner implements TaskRuns {
         taskId: task.id,
         downstream: this.#jjDownstreamOf(task.id),
         projectConfig: jjStore.getProjectConfig(project.id, project.path),
+        notifyDownstream: (news) => {
+          // Not a wake: it lands on the other task's timeline, which is what tells a running
+          // executor, or a reviewer, what moved under the work while it was there.
+          this.#deps.board.comment(
+            news.taskId,
+            news.note,
+            { kind: "system", agentId: null },
+            { wake: false },
+          );
+        },
       });
-      return settled.note;
-    } catch {
+      const leftStale =
+        settled.stale.length === 0
+          ? undefined
+          : `Related work left alone: ${settled.stale
+              .map(
+                (news) =>
+                  `#${news.taskNumber ?? news.taskId} is running on a change this task moved`,
+              )
+              .join(
+                ", ",
+              )}. It was told without being woken; do not repair its workspace from here.`;
+      return (
+        [settled.note, leftStale]
+          .filter((part): part is string => part !== undefined)
+          .join("\n\n") || undefined
+      );
+    } catch (error) {
+      // A workspace that cannot be settled as it stands (stale, divergent, conflicted in a way the
+      // task cannot resolve) is a note for the user, not a reason to say nothing.
+      if (error instanceof JjWorkspaceError) return error.message;
       return undefined;
     }
   }
 
   /**
-   * The tasks that wait for this one and are still being worked on, as `jj` workspaces to refresh:
-   * their working copies go stale when this task's change moves.
+   * The tasks that wait for this one, as far as their workspaces go: the ones with a `jj` workspace
+   * still open, which are the ones that go stale when this task's change moves.
    */
   #jjDownstreamOf(taskId: string): JjDownstreamWorkspace[] {
     const jjStore = this.#deps.jjStore;
@@ -1958,15 +1993,61 @@ export class TaskRunner implements TaskRuns {
     return this.#deps.board
       .graph()
       .dependentsOf(taskId)
-      .map((edge) => jjStore.getTask(edge.taskId))
-      .filter(
-        (state): state is JjTaskState =>
-          state !== undefined && this.active(state.taskId),
-      )
-      .map((state) => ({
-        taskId: state.taskId,
-        workspacePath: state.workspacePath,
-      }));
+      .flatMap((edge) => {
+        const state = jjStore.getTask(edge.taskId);
+        const task = this.#deps.tasks.get(edge.taskId);
+        if (state === undefined || task === undefined) return [];
+        if (task.status === "done" || task.status === "cancelled") return [];
+        return [
+          {
+            taskId: state.taskId,
+            taskNumber: state.taskNumber,
+            workspacePath: state.workspacePath,
+            status: task.status,
+          },
+        ];
+      });
+  }
+
+  /**
+   * The tasks whose workspaces are built on this one's change, for the warning a rework of it is
+   * given: they are the ones a rewrite would leave stale.
+   */
+  #jjDependentsOf(taskId: string): { number: number; status: string }[] {
+    return this.#deps.board
+      .graph()
+      .dependentsOf(taskId)
+      .flatMap((edge) => {
+        const task = this.#deps.tasks.get(edge.taskId);
+        // Only a task that has a workspace of its own sits on this one's change.
+        if (
+          task === undefined ||
+          (task.status !== "in_progress" &&
+            task.status !== "in_review" &&
+            task.status !== "blocked")
+        )
+          return [];
+        return [{ number: task.number, status: task.status }];
+      });
+  }
+
+  /** The task's dependencies in its own project, as the parents of its workspace. */
+  #jjDependenciesOf(task: TaskRecord): JjTaskDependency[] {
+    const graph = this.#deps.board.graph();
+    return graph.dependenciesOf(task.id).flatMap((edge) => {
+      const dependency = this.#deps.tasks.get(edge.dependsOnId);
+      if (dependency === undefined || dependency.projectId !== task.projectId)
+        return [];
+      // A task with subtasks has no change of its own: the work is its subtasks'.
+      if (graph.hasChildren(dependency.id)) return [];
+      return [
+        {
+          taskId: dependency.id,
+          number: dependency.number,
+          status: dependency.status,
+        },
+      ];
+    });
   }
 
   /**
@@ -2700,9 +2781,10 @@ export class TaskRunner implements TaskRuns {
       ? (machine.home ?? (machine.kind === "primary" ? homedir() : "/"))
       : project.path;
     let branch: string | null = null;
+    let conflictFiles: readonly string[] = [];
     if (task.workspaceMode === "worktree" && !elsewhere) {
-      // The base is worked out now: one the task depends on may be done, and its branch gone.
-      const { base, why } = board.baseFor(task);
+      // The base is worked out now: the dependencies' changes, or the one the task named.
+      const { why } = board.baseFor(task);
       // A `jj` workspace lives in the machine's own eta data: the primary knows its data
       // directory, a daemon's is `~/.eta` in the account it runs as.
       const root =
@@ -2715,11 +2797,19 @@ export class TaskRunner implements TaskRuns {
         throw new Error(
           `${machine.name} has no known home directory, so the task's workspace cannot be placed on it`,
         );
+      // A run that starts over (a rerun) cuts its workspace from the latest parents and drops the
+      // work the last attempt left; a first run makes it. One woken by a comment keeps it as it is.
+      const rerun =
+        run.agentId === null &&
+        run.continuesRunId === null &&
+        runs.lastSessionOf(task.id) !== undefined;
       const made = await prepareWorktree(this.#deps.transport(machine), {
         projectPath: project.path,
         projectId: project.id,
         number: task.number,
-        base,
+        base: task.baseBranch,
+        dependencies: this.#jjDependenciesOf(task),
+        isRerun: rerun,
         machineId: machine.id,
         root,
         taskId: task.id,
@@ -2733,6 +2823,7 @@ export class TaskRunner implements TaskRuns {
       });
       cwd = made.cwd;
       branch = made.branch;
+      conflictFiles = made.conflictFiles;
       if (task.worktreePath !== made.path)
         board.setWorktree(task.id, made.path, made.branch);
     }
@@ -2807,8 +2898,14 @@ export class TaskRunner implements TaskRuns {
           carriesOn,
         )
       : carriesOn === true
-        ? this.#carryOnOf(task, cwd, branch, words.length > 0, elsewhere)
-        : this.#promptOf(task, cwd, branch, elsewhere);
+        ? this.#carryOnOf(task, cwd, branch, words.length > 0, elsewhere, {
+            conflicts: conflictFiles,
+            dependents: this.#jjDependentsOf(task.id),
+          })
+        : this.#promptOf(task, cwd, branch, elsewhere, {
+            conflicts: conflictFiles,
+            dependents: this.#jjDependentsOf(task.id),
+          });
     const conversationId = task.originConversationId ?? key;
     const info: RunInfo = {
       conversationId,
@@ -3016,6 +3113,10 @@ export class TaskRunner implements TaskRuns {
     cwd: string,
     branch: string | null,
     elsewhere: boolean,
+    extras: {
+      conflicts: readonly string[];
+      dependents: readonly { number: number; status: string }[];
+    },
   ): string {
     const conversation =
       task.originConversationId === null
@@ -3028,6 +3129,8 @@ export class TaskRunner implements TaskRuns {
         ? undefined
         : `It came from the conversation "${conversation.name}" (id ${conversation.id}); your result is posted there.`,
       `## Where you work\n\n${workingIn(cwd, branch, elsewhere, this.#jjStateOf(task.id))}`,
+      extras.conflicts.length === 0 ? undefined : jjConflicts(extras.conflicts),
+      jjUpstreamNotice(extras.dependents),
       REVIEW_EVIDENCE,
       delivering(
         branch,
@@ -3055,6 +3158,10 @@ export class TaskRunner implements TaskRuns {
     branch: string | null,
     hasWords: boolean,
     elsewhere: boolean,
+    extras: {
+      conflicts: readonly string[];
+      dependents: readonly { number: number; status: string }[];
+    },
   ): string {
     const standing: Record<string, string> = {
       in_review:
@@ -3071,6 +3178,8 @@ export class TaskRunner implements TaskRuns {
         `It is [${task.status}] and being worked on: what follows is what people on the task want of it now.`
       }\n\nRead what is above before you read the project again, and do not redo what you already did. get_task shows the whole task with its timeline, including anything changed since you were first briefed.`,
       `## Where you work\n\n${workingIn(cwd, branch, elsewhere, this.#jjStateOf(task.id))}`,
+      extras.conflicts.length === 0 ? undefined : jjConflicts(extras.conflicts),
+      jjUpstreamNotice(extras.dependents),
       REVIEW_EVIDENCE,
       delivering(
         branch,
