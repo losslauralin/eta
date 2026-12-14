@@ -1,9 +1,9 @@
 # A fork's own Linux release, kept beside `release.yml` instead of inside it so rebasing onto
 # upstream never touches a file upstream owns.
 #
-# A `fork-v*` tag publishes a Release of this repository with linux-x64 only (the host as one file,
-# its daemon gzipped, `eta-host.json` and `SHA256SUMS`). There is no macOS or Windows leg and no
-# full `ci.yml` in front of it: the build checks itself once it is a file (`--version`,
+# A `fork-eta-host-jj-v*` tag publishes a Release of this repository with linux-x64 only (the host as
+# one file, its daemon gzipped, `eta-host.json` and `SHA256SUMS`). There is no macOS or Windows leg
+# and no full `ci.yml` in front of it: the build checks itself once it is a file (`--version`,
 # `upgrade --help`, a terminal, `/up` and the page), which is what takes the minutes. Machines of
 # another platform have no daemon in such a Release.
 #
@@ -13,15 +13,15 @@ name: Fork release (linux-x64)
 
 on:
   push:
-    tags: ["fork-v*"]
-  # A tag whose run was lost: `gh workflow run fork-release-linux.yml --ref fork-v0.2.0`. A tag can
-  # also be named in `tag` instead, and it must exist: the build is of that tag's commit. With no
-  # tag at all this only builds, and the files are left as run artifacts.
+    tags: ["fork-eta-host-jj-v*"]
+  # A tag whose run was lost: `gh workflow run fork-release-linux.yml --ref fork-eta-host-jj-v0.2.0`.
+  # A tag can also be named in `tag` instead, and it must exist: the build is of that tag's commit.
+  # With no tag at all this only builds, and the files are left as run artifacts.
   workflow_dispatch:
     inputs:
       tag:
         description: >-
-          The tag to publish, like fork-v0.2.0. Empty builds only, with no Release.
+          The tag to publish, like fork-eta-host-jj-v0.2.0. Empty builds only, with no Release.
         type: string
         default: ""
 
@@ -58,8 +58,8 @@ jobs:
             printf 'tag=\nversion=\n' >> "$GITHUB_OUTPUT"
             exit 0
           fi
-          if [[ ! $TAG =~ ^fork-v[0-9]+\.[0-9]+\.[0-9]+(-[0-9A-Za-z.-]+)?$ ]]; then
-            echo "::error::A fork release runs on a tag like fork-v0.2.0, not on $TAG."
+          if [[ ! $TAG =~ ^fork-eta-host-jj-v[0-9]+\.[0-9]+\.[0-9]+(-[0-9A-Za-z.-]+)?$ ]]; then
+            echo "::error::A fork release runs on a tag like fork-eta-host-jj-v0.2.0, not on $TAG."
             exit 1
           fi
           if ! gh api "repos/$GH_REPO/git/ref/tags/$TAG" --silent; then
@@ -68,7 +68,7 @@ jobs:
           fi
           {
             echo "tag=$TAG"
-            echo "version=${TAG#fork-v}"
+            echo "version=${TAG#fork-eta-host-jj-v}"
           } >> "$GITHUB_OUTPUT"
 
       # The builds upload to a draft, so nobody sees a release before it is whole, and a draft can be
@@ -88,13 +88,15 @@ jobs:
           if [[ $draft == none ]]; then
             # From the previous fork release, newest first. Drafts are left out, so a failed tag
             # does not count. The prefix is in the pattern because `-` is also how a pre-release
-            # says so: `fork-v0.2.0` must not read as one.
+            # says so: `fork-eta-host-jj-v0.2.0` must not read as one. The `eta-host-jj-` is
+            # optional so the `fork-v*` releases from before the rename still count: the first tag
+            # under the new prefix takes its notes from the last one of those.
             previous=$(gh api --paginate "repos/$GH_REPO/releases?per_page=100" \
               --jq '.[] | select(.draft | not) | .tag_name' |
-              grep -E '^fork-v[0-9]' | grep -vxF "$TAG" | head -n 1 || true)
+              grep -E '^fork-(eta-host-jj-)?v[0-9]' | grep -vxF "$TAG" | head -n 1 || true)
             notes=()
             if [[ -n $previous ]]; then notes+=(--notes-start-tag "$previous"); fi
-            # The version, not the tag: every tag here starts with `fork-v`.
+            # The version, not the tag: every tag here starts with `fork-eta-host-jj-v`.
             gh release create "$TAG" --draft --verify-tag --title "$TAG" --generate-notes "${notes[@]}" \
               --prerelease="$([[ $VERSION == *-* ]] && echo true || echo false)"
           fi
