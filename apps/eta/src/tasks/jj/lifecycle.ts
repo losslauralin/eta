@@ -17,6 +17,7 @@ import type { JjProjectConfig, JjStore, JjTaskState } from "./store";
 import { shellQuote } from "@eta/ssh";
 import {
   abandonChanges,
+  abandonUnreferencedCommit,
   addWorkspace,
   captureTaskRevision,
   countUnpushedChanges,
@@ -767,7 +768,8 @@ export async function settleJjTaskOnReview(
 
 /**
  * Takes a task's workspace away. Only a clean one goes: uncommitted work is kept for the user to
- * look at.
+ * look at. A `@` that holds nothing but eta's own memory is clean too, and the snapshot of it is
+ * dropped along with the workspace.
  */
 export async function removeJjWorkspace(
   transport: SshTransport,
@@ -789,6 +791,17 @@ export async function removeJjWorkspace(
     });
     if (changed.length > 0) return "kept";
   }
+
+  // `@` as eta left it: not the task's work (the harness writes its memory where the session works,
+  // and `jj` snapshots `.eta/` into a commit of its own), not a conflict, not the revision the
+  // workspace produced. Its commit id is taken here, while the workspace still answers for it.
+  const etaOnlyCommitId =
+    revision.workingCopy !== null &&
+    !revision.workingCopy.empty &&
+    !revision.uncommittedWorkingCopy &&
+    revision.workingCopy.commitId !== revision.head?.commitId
+      ? revision.workingCopy.commitId
+      : null;
 
   const repoRoot = await findJjRoot(transport, input.workspacePath, {
     signal: input.signal,
@@ -819,6 +832,20 @@ export async function removeJjWorkspace(
   if (removed.code !== 0) {
     throw new Error(
       removed.stderr.trim() || `could not remove ${input.workspacePath}`,
+    );
+  }
+  // After the removal, and only after: taking the workspace away is what the call is for, and the
+  // snapshot `jj workspace forget` leaves behind (it discards only a completely empty `@`) is
+  // tidied up here, under the repository lock, whenever nothing else claims it. The command runs
+  // where the repository is reachable after the workspace is gone, the project's own directory,
+  // and reads the graph without snapshotting its working copy.
+  if (etaOnlyCommitId !== null) {
+    await abandonUnreferencedCommit(
+      transport,
+      lockKey,
+      input.projectPath,
+      etaOnlyCommitId,
+      input.signal === undefined ? {} : { signal: input.signal },
     );
   }
   return "removed";

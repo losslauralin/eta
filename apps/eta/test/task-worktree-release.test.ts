@@ -7,7 +7,7 @@
  * the task's change is one change id, and "clean" means `@` holds nothing but eta's own files.
  */
 import { existsSync } from "node:fs";
-import { mkdtemp, rm, writeFile } from "node:fs/promises";
+import { mkdir, mkdtemp, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import process from "node:process";
@@ -43,6 +43,44 @@ afterEach(async () => {
 });
 
 const repo = () => join(dir, "repo");
+
+/** The commits the repository still holds as live, mutable changes. */
+const mutableCommits = async (): Promise<string[]> =>
+  (
+    await runJj(
+      transport,
+      repo(),
+      ["log", "--no-graph", "-r", "mutable()", "-T", 'commit_id ++ "\\n"'],
+      { ignoreWorkingCopy: true },
+    )
+  )
+    .split("\n")
+    .map((line) => line.trim())
+    .filter((line) => line !== "");
+
+const commitOf = async (cwd: string, revset: string): Promise<string> =>
+  (
+    await runJj(
+      transport,
+      cwd,
+      ["log", "--no-graph", "-r", revset, "-T", "commit_id"],
+      { ignoreWorkingCopy: true },
+    )
+  ).trim();
+
+/** eta's project memory, written where the session works, as the harness writes it. */
+const writeMemory = async (workspace: string): Promise<void> => {
+  await mkdir(join(workspace, ".eta", "memory", "topics"), {
+    recursive: true,
+  });
+  await writeFile(join(workspace, ".eta", "MEMORY.md"), "# memory\n");
+  await writeFile(
+    join(workspace, ".eta", "memory", "topics", "foo.md"),
+    "# foo\n",
+  );
+  // Reading snapshots them: `@` now holds them, and nothing else.
+  await runJj(transport, workspace, ["status"]);
+};
 
 const make = () =>
   prepareWorktree(transport, {
@@ -192,6 +230,157 @@ describe("removeWorktree", () => {
           jjStore: store,
         }),
       ).toBe("removed");
+    },
+    process.platform === "win32" ? 60_000 : undefined,
+  );
+
+  it(
+    "drops the `.eta/`-only snapshot a forgotten workspace leaves behind",
+    async () => {
+      const made = await make();
+      await writeFile(
+        join(made.path, "feature.ts"),
+        "export const feature = 1;\n",
+      );
+      await runJj(transport, made.path, ["commit", "-m", "feat: sealed"]);
+      const sealed = await commitOf(made.path, "@-");
+
+      await writeMemory(made.path);
+      const etaOnly = await commitOf(made.path, "@");
+      expect(etaOnly).not.toBe(sealed);
+      expect(await mutableCommits()).toContain(etaOnly);
+
+      expect(
+        await removeWorktree(transport, {
+          projectPath: repo(),
+          path: made.path,
+          machineId,
+          taskId: "t7",
+          jjStore: store,
+        }),
+      ).toBe("removed");
+
+      // The sealed work survives; the snapshot of eta's own files does not stay as a commit of its
+      // own in the repository.
+      const mutable = await mutableCommits();
+      expect(mutable).toContain(sealed);
+      expect(mutable).not.toContain(etaOnly);
+      expect(
+        await runJj(
+          transport,
+          repo(),
+          ["log", "-r", 'description(glob:"feat*")'],
+          { ignoreWorkingCopy: true },
+        ),
+      ).toContain("feat: sealed");
+    },
+    process.platform === "win32" ? 60_000 : undefined,
+  );
+
+  it(
+    "keeps an `.eta/`-only snapshot a bookmark points at",
+    async () => {
+      const made = await make();
+      await writeMemory(made.path);
+      const etaOnly = await commitOf(made.path, "@");
+      await runJj(transport, repo(), [
+        "bookmark",
+        "create",
+        "keep-me",
+        "-r",
+        etaOnly,
+      ]);
+
+      expect(
+        await removeWorktree(transport, {
+          projectPath: repo(),
+          path: made.path,
+          machineId,
+          taskId: "t7",
+          jjStore: store,
+        }),
+      ).toBe("removed");
+
+      expect(await mutableCommits()).toContain(etaOnly);
+      expect(
+        await runJj(transport, repo(), ["bookmark", "list"], {
+          ignoreWorkingCopy: true,
+        }),
+      ).toContain("keep-me");
+    },
+    process.platform === "win32" ? 60_000 : undefined,
+  );
+
+  it(
+    "keeps an `.eta/`-only snapshot something is built on",
+    async () => {
+      const made = await make();
+      await writeMemory(made.path);
+      const etaOnly = await commitOf(made.path, "@");
+      await runJj(transport, repo(), ["new", etaOnly, "-m", "built on it"]);
+
+      expect(
+        await removeWorktree(transport, {
+          projectPath: repo(),
+          path: made.path,
+          machineId,
+          taskId: "t7",
+          jjStore: store,
+        }),
+      ).toBe("removed");
+
+      expect(await mutableCommits()).toContain(etaOnly);
+      expect(
+        await runJj(
+          transport,
+          repo(),
+          ["log", "-r", 'description(glob:"built*")'],
+          { ignoreWorkingCopy: true },
+        ),
+      ).toContain("built on it");
+    },
+    process.platform === "win32" ? 60_000 : undefined,
+  );
+
+  it(
+    "keeps an `.eta/`-only snapshot another workspace has checked out",
+    async () => {
+      const made = await make();
+      await writeMemory(made.path);
+      const etaOnly = await commitOf(made.path, "@");
+      // A second workspace, brought to the same commit: `jj edit` is how a workspace's `@` becomes
+      // a commit another workspace's `@` already is.
+      const second = join(dir, "data", "worktrees", "p", "second");
+      await runJj(transport, repo(), [
+        "workspace",
+        "add",
+        second,
+        "--name",
+        "eta-task-8",
+        "-r",
+        "@",
+      ]);
+      await runJj(transport, second, ["edit", etaOnly]);
+
+      expect(
+        await removeWorktree(transport, {
+          projectPath: repo(),
+          path: made.path,
+          machineId,
+          taskId: "t7",
+          jjStore: store,
+        }),
+      ).toBe("removed");
+
+      expect(await mutableCommits()).toContain(etaOnly);
+      expect(
+        await runJj(
+          transport,
+          repo(),
+          ["log", "--no-graph", "-r", "working_copies()", "-T", "commit_id"],
+          { ignoreWorkingCopy: true },
+        ),
+      ).toContain(etaOnly);
     },
     process.platform === "win32" ? 60_000 : undefined,
   );

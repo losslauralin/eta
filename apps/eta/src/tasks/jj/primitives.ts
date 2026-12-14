@@ -821,6 +821,54 @@ export async function abandonChanges(
   });
 }
 
+/**
+ * Drops a commit that held nothing but eta's own files and that nothing points to any more.
+ *
+ * eta writes its project memory where the session works, so `jj` snapshots `.eta/` into a working
+ * copy commit of its own. `jj workspace forget` discards only a completely empty `@`, so that
+ * snapshot would stay behind as a commit nothing has any use for. It goes only when the graph says
+ * it is nobody's: still there and mutable, with no child, no bookmark and no other workspace's `@`
+ * on it. Everything else is kept, because it is either work or something a task still sits on.
+ *
+ * `--ignore-working-copy` throughout: the commits it asks about are read without writing a
+ * snapshot of whichever workspace the command runs in, and `abandon` only rewrites the commit it
+ * names.
+ */
+export async function abandonUnreferencedCommit(
+  transport: SshTransport,
+  lockKey: string,
+  cwd: string,
+  commitId: string,
+  options: RunJjOptions = {},
+): Promise<boolean> {
+  return await withRepoLock(lockKey, transport, cwd, async () => {
+    const readOptions: RunJjOptions = { ...options, ignoreWorkingCopy: true };
+    const matching = async (revset: string): Promise<string[]> =>
+      (
+        await runJj(
+          transport,
+          cwd,
+          ["log", "--no-graph", "-r", revset, "-T", "commit_id"],
+          readOptions,
+        )
+      )
+        .split("\n")
+        .map((line) => line.trim())
+        .filter((line) => line !== "");
+    // Naming the commit id makes jj answer for a hidden one too, so this says what the commit is
+    // now, and an already abandoned commit simply falls out of the abandon below.
+    if ((await matching(`${commitId} & mutable()`)).length === 0) return false;
+    if ((await matching(`children(${commitId})`)).length > 0) return false;
+    if (
+      (await matching(`${commitId} & (bookmarks() | working_copies())`))
+        .length > 0
+    )
+      return false;
+    await runJj(transport, cwd, ["abandon", commitId], readOptions);
+    return true;
+  });
+}
+
 /** How far up `@`'s history the no-bases head search walks before giving up. */
 const MAX_ANCESTOR_STEPS = 64;
 
