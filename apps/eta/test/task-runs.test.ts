@@ -508,31 +508,6 @@ describe("a task run", () => {
     expect(said).not.toContain("the agent that made this task is gone");
   });
 
-  it("offers the executor the jj_megamerge tool", async () => {
-    const r = await room(finishes());
-    const task = make(r, "Megamerge", "local");
-    await until(() => reviewed(r.w, task.id));
-    const run = r.requests.find(
-      (request) => isRun(request) && numberOf(request) === task.number,
-    )!;
-    expect(run.tools).toContain("jj_megamerge");
-  });
-
-  it("offers jj_megamerge to an agent in the group, which is where a project is talked about", async () => {
-    const r = await room(finishes());
-    const tools = r.w.host.product.sessionHooks.sessionTools({
-      meta: {
-        id: "group-session",
-        createdAt: 0,
-        cwd: r.project.path,
-        agentId: r.ada.id,
-        conversationId: r.group.id,
-      },
-      session: undefined as never,
-    });
-    expect(tools.map((tool) => tool.name)).toContain("jj_megamerge");
-  });
-
   it("says the maker is missing when the maker executes and is not registered", async () => {
     const r = await room(finishes());
     const task = make(r, "Ada's own", "local");

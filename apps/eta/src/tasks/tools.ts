@@ -31,7 +31,6 @@ import type { AgentStore } from "../agents/store";
 import type { SessionHooks } from "../session-hooks";
 import type { TaskAsks } from "./asks";
 import type { TaskBoard } from "./board";
-import type { JjMegamergeDeps } from "./jj/tools";
 import type { ParkOutcome, TaskRunner } from "./runner";
 import type { RunRecord } from "./runs";
 import type { TaskRecord } from "./store";
@@ -51,7 +50,6 @@ import { resolveNamed } from "../conversations/routing";
 import { taskOf } from "../session-owner";
 import { ARCHIVED_RULE, archivedNote, archivedSaid } from "./archived";
 import { GROUP_WAKE_BUDGET } from "./group-wake";
-import { jjMegamergeTool } from "./jj/tools";
 import { executorOf } from "./store";
 
 /** A failure the model can act on, from anything the board refused. */
@@ -183,11 +181,6 @@ export interface TaskToolDeps {
   workspaceFor: WorkspaceChoice;
   /** Describe a linked group only when this agent is still a member. */
   groupInfo: (conversationId: string, agentId: string) => string;
-  /**
-   * The `jj` store, the projects it knows and the machines it reaches, for the `jj_megamerge`
-   * tool. Absent, the tool is not registered.
-   */
-  jj?: JjMegamergeDeps | undefined;
   captain?: {
     isCaptain: (agentId: string) => boolean;
   };
@@ -838,11 +831,6 @@ function conversationTools(
     ...(deps.asks === undefined
       ? []
       : taskQuestionTools(deps.asks, who.agentId)),
-    // A megamerge is the project's, not a task's: the agent a user talks to in the group manages
-    // it, as the executor of a task does.
-    ...(deps.jj === undefined
-      ? []
-      : [toKernelTool(jjMegamergeTool(deps.jj), none)]),
   ] as KernelTool[];
 }
 
@@ -1334,9 +1322,6 @@ function runTools(
     toKernelTool(askGroup, none),
     toKernelTool(finish, none),
     ...(runner.waits() ? [toKernelTool(wait, none)] : []),
-    ...(deps.jj === undefined
-      ? []
-      : [toKernelTool(jjMegamergeTool(deps.jj), none)]),
   ] as KernelTool[];
 }
 

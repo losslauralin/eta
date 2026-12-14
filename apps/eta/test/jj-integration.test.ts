@@ -9,7 +9,6 @@
  * The storage tests are the exception: they need no `jj` and always run.
  */
 import type { Database } from "bun:sqlite";
-import type { JjRevision } from "../src/tasks/jj/primitives";
 import type { JjPromptState } from "../src/tasks/jj/prompts";
 import { execFileSync } from "node:child_process";
 import { existsSync } from "node:fs";
@@ -34,30 +33,22 @@ import {
 import {
   jjHead,
   prepareJjWorkspace,
-  removeJjWorkspace,
   settleJjTaskOnReview,
 } from "../src/tasks/jj/lifecycle";
 import {
   captureTaskRevision,
-  checkIntegrationCleanliness,
-  detachFromMegamerge,
   findJjPrefix,
   findJjRoot,
-  hasDivergentChanges,
+  forgetWorkspace,
   inspectStatus,
-  isAbandonableMegamerge,
   listChangedFiles,
-  megamergeParents,
-  PRIVATE_MEGAMERGE_PREFIX,
   readRevisions,
   readWorkingCopy,
   resolveEffectiveBase,
-  restackProject,
   runJj,
 } from "../src/tasks/jj/primitives";
 import { jjDelivering, jjWorkingIn } from "../src/tasks/jj/prompts";
 import { DEFAULT_JJ_PROJECT_CONFIG, JjStore } from "../src/tasks/jj/store";
-import { jjMegamergeTool } from "../src/tasks/jj/tools";
 import { tempDir } from "./support/host";
 
 const jjVersion = ((): string | null => {
@@ -139,7 +130,6 @@ async function prepare(input: {
   number: number;
   title?: string;
   base?: string | null;
-  dependencies?: string[];
 }) {
   return await prepareJjWorkspace(transport, {
     machineId,
@@ -152,35 +142,15 @@ async function prepare(input: {
       title: input.title ?? `task ${input.number}`,
     },
     base: input.base ?? null,
-    dependencyTaskIds: input.dependencies ?? [],
     jjStore: input.store,
   });
 }
 
-/** A repository whose `trunk()` is a real remote `main`, for the persistent-megamerge suite. */
-async function repoWithRemote(): Promise<{
-  repo: string;
-  initial: JjRevision;
-}> {
-  const remote = await tempDir("eta-jj-remote-");
-  await shell(`cd ${q(remote)} && git init -q --bare .`);
-  const repo = await jjRepo();
-  const initial = await commitFile(repo, "README.md", "base\n", "base");
-  await runJj(transport, repo, ["bookmark", "create", "main", "-r", "@-"]);
-  await runJj(transport, repo, ["git", "remote", "add", "origin", remote]);
-  await runJj(transport, repo, ["git", "push", "-b", "main"]);
-  await runJj(transport, repo, ["git", "fetch"]);
-  return { repo, initial };
-}
-
 const state: JjPromptState = {
-  kind: "track",
   workspaceName: "eta-task-1",
   workspacePath: "/tmp/eta-task-1",
   baseChangeIds: ["aaaa", "bbbb"],
   headChangeId: "cccc",
-  megamergeChangeId: null,
-  megamergeOwnedByTask: false,
 };
 
 describe("the jj modules", () => {
@@ -195,7 +165,6 @@ describe("the jj modules", () => {
       "primitives.ts",
       "prompts.ts",
       "store.ts",
-      "tools.ts",
     ]);
     for (const file of files) {
       const source = await readFile(join(dir, file), "utf8");
@@ -211,6 +180,30 @@ describe("the jj modules", () => {
         /\bjj\s+(?:stack|stage|restack)\b/,
       );
     }
+  });
+
+  it("invokes jj as eta's own raw, non-interactive call and never forgets default", async () => {
+    const scripts: string[] = [];
+    const recorder = {
+      home: "/home/me",
+      overSsh: false,
+      close: async () => {},
+      run: async (script: string) => {
+        scripts.push(script);
+        return { code: 0, stdout: "", stderr: "" };
+      },
+    };
+    await runJj(recorder, "/repo", ["status"]);
+    expect(scripts).toHaveLength(1);
+    expect(scripts[0]).toContain("ETA_JJ_RAW=1");
+    expect(scripts[0]).not.toContain("ui.interactive");
+
+    // The main workspace is the project's own checkout: forgetting it is refused before any jj
+    // command runs at all.
+    await expect(
+      forgetWorkspace(recorder, machineId, "/repo", "default"),
+    ).rejects.toThrow(/default workspace/);
+    expect(scripts).toHaveLength(1);
   });
 
   it("leave the migrations directory untouched", async () => {
@@ -238,15 +231,6 @@ describe("the jj modules", () => {
       expect(text).toContain("Never run a bare `git` command");
       expect(text).toContain("Never rewrite history repo-wide");
     }
-    const integration = jjDelivering(
-      `${PRIVATE_MEGAMERGE_PREFIX}: #3 join`,
-      false,
-      false,
-      { ...state, kind: "integration", megamergeChangeId: "mmmm" },
-    );
-    expect(integration).toContain("jj absorb");
-    expect(integration).toContain("jj squash --into <upstream_change_id> -u");
-    expect(integration).toContain("Never run `jj commit` above the megamerge");
   });
 });
 
@@ -282,7 +266,7 @@ describe("option C storage in eta.sqlite", () => {
     });
   });
 
-  it("keeps project config and task state, with .eta/jj.json as a read-only fallback", async () => {
+  it("keeps project config and task state, with .eta/jj.json standing before the row", async () => {
     const { store } = await openStore();
     const projectPath = await tempDir("eta-jj-project-");
     await mkdir(join(projectPath, ".eta"), { recursive: true });
@@ -291,59 +275,55 @@ describe("option C storage in eta.sqlite", () => {
       JSON.stringify({
         defaultBaseRevset: "main",
         setupCommand: 'ln -sfn "$ETA_PROJECT_ROOT/node_modules" node_modules',
-        autoAttachToMegamerge: true,
         requireRemotePush: true,
       }),
     );
     expect(store.getProjectConfig(projectId, projectPath)).toMatchObject({
       defaultBaseRevset: "main",
       setupCommand: 'ln -sfn "$ETA_PROJECT_ROOT/node_modules" node_modules',
-      autoAttachToMegamerge: true,
       requireRemotePush: true,
-      megamergeChangeId: null,
     });
 
     const saved = store.upsertProjectConfig({
       projectId,
       defaultBaseRevset: "trunk()",
-      megamergeChangeId: "mmmm",
-      autoAttachToMegamerge: false,
       setupCommand: null,
       requireRemotePush: false,
     });
-    // The database row wins over the file, field by field.
-    expect(store.getProjectConfig(projectId, projectPath)).toEqual(saved);
-    expect(
-      store.getProjectConfig(projectId, projectPath).defaultBaseRevset,
-    ).toBe("trunk()");
+    // The checkout's own file wins over the database row, field by field.
+    expect(store.getProjectConfig(projectId, projectPath)).toEqual({
+      ...saved,
+      defaultBaseRevset: "main",
+      setupCommand: 'ln -sfn "$ETA_PROJECT_ROOT/node_modules" node_modules',
+      requireRemotePush: true,
+    });
+    // Without the path, the row is what is read.
+    expect(store.getProjectConfig(projectId)).toEqual(saved);
+    expect(store.getProjectConfig("nothing")).toEqual({
+      projectId: "nothing",
+      ...DEFAULT_JJ_PROJECT_CONFIG,
+      updatedAt: 0,
+    });
 
     const written = store.upsertTask({
       taskId: "t1",
       projectId,
       machineId,
       taskNumber: 1,
-      kind: "track",
       workspaceName: "eta-task-1",
       workspacePath: "/w/task-1",
       baseChangeIds: ["c1"],
       headChangeId: "h1",
       headCommitId: "k1",
-      megamergeChangeId: null,
-      megamergeOwnedByTask: false,
     });
     expect(written).toMatchObject({
       baseChangeIds: ["c1"],
       headChangeId: "h1",
       headCommitId: "k1",
       uncommittedWorkingCopy: false,
-      dirtyMegamerge: false,
-      strayChangeIds: [],
     });
     expect(store.getTask("t1")).toEqual(written);
     expect(store.getTaskByNumber(projectId, 1)?.taskId).toBe("t1");
-    expect(
-      store.listProjectTasks(projectId).map((task) => task.taskId),
-    ).toEqual(["t1"]);
 
     store.upsertTask({
       ...written,
@@ -351,8 +331,6 @@ describe("option C storage in eta.sqlite", () => {
       headCommitId: "k2",
       uncommittedWorkingCopy: true,
       hasConflict: true,
-      dirtyMegamerge: true,
-      strayChangeIds: ["s1"],
     });
     expect(store.getTask("t1")).toMatchObject({
       baseChangeIds: ["c1"],
@@ -360,8 +338,6 @@ describe("option C storage in eta.sqlite", () => {
       headCommitId: "k2",
       uncommittedWorkingCopy: true,
       hasConflict: true,
-      dirtyMegamerge: true,
-      strayChangeIds: ["s1"],
     });
     store.deleteTask("t1");
     expect(store.getTask("t1")).toBeUndefined();
@@ -378,20 +354,17 @@ describe("option C storage in eta.sqlite", () => {
     db.exec(
       "INSERT INTO task (number, id, title, description, status, created_at, updated_at) VALUES (1, 't1', 'one', '', 'todo', 1, 1)",
     );
-    store.upsertProjectConfig({ projectId, megamergeChangeId: "mmmm" });
+    store.upsertProjectConfig({ projectId, defaultBaseRevset: "main" });
     store.upsertTask({
       taskId: "t1",
       projectId,
       machineId,
       taskNumber: 1,
-      kind: "track",
       workspaceName: "eta-task-1",
       workspacePath: "/w/task-1",
       baseChangeIds: [],
       headChangeId: null,
       headCommitId: null,
-      megamergeChangeId: null,
-      megamergeOwnedByTask: false,
     });
     expect(db.query("PRAGMA foreign_key_check").all()).toEqual([]);
 
@@ -418,8 +391,13 @@ describe("option C storage in eta.sqlite", () => {
     db.exec("DELETE FROM task WHERE id = 't1'");
     db.exec("DELETE FROM project WHERE id = 'p1'");
     expect(store.sweepOrphans()).toEqual({ tasks: 1, projects: 1 });
-    expect(store.listProjectTasks(projectId)).toEqual([]);
-    expect(store.getProjectConfig(projectId).megamergeChangeId).toBeNull();
+    expect(store.getTask("t1")).toBeUndefined();
+    // The project is gone, so its row is swept and the defaults are what is left.
+    expect(store.getProjectConfig(projectId)).toEqual({
+      projectId,
+      ...DEFAULT_JJ_PROJECT_CONFIG,
+      updatedAt: 0,
+    });
     expect(db.query("PRAGMA foreign_key_check").all()).toEqual([]);
   });
 });
@@ -452,15 +430,10 @@ jjSuite(`the jj kernel (${jjVersion ?? "no jj"})`, () => {
     }
   });
 
-  it("never bases a task on a private megamerge", async () => {
+  it("never bases a task on a private bookkeeping commit", async () => {
     const repo = await jjRepo();
     const initial = await commitFile(repo, "README.md", "hello\n", "initial");
-    await commitFile(
-      repo,
-      "private.ts",
-      "x\n",
-      `${PRIVATE_MEGAMERGE_PREFIX}: scratch`,
-    );
+    await commitFile(repo, "private.ts", "x\n", "private: scratch");
     expect(await resolveEffectiveBase(transport, repo, "trunk()")).toEqual({
       kind: "parents",
       changeIds: [initial.changeId],
@@ -485,7 +458,6 @@ jjSuite(`the jj kernel (${jjVersion ?? "no jj"})`, () => {
       });
 
       const prepared = await prepare({ repo, root, store, number: 1 });
-      expect(prepared.kind).toBe("track");
       expect(prepared.path).toBe(`${root}/worktrees/${projectId}/task-1`);
       expect(prepared.cwd).toBe(prepared.path);
       expect(prepared.branch).toBe("eta/task-1");
@@ -500,7 +472,6 @@ jjSuite(`the jj kernel (${jjVersion ?? "no jj"})`, () => {
         "eta-task-1",
       );
       expect(store.getTask("t1")).toMatchObject({
-        kind: "track",
         workspacePath: prepared.path,
         baseChangeIds: [base.changeId],
       });
@@ -610,30 +581,11 @@ jjSuite(`the jj kernel (${jjVersion ?? "no jj"})`, () => {
     expect(store.getTask("t3")?.uncommittedWorkingCopy).toBe(true);
   });
 
-  it("takes a working copy that holds only eta's own memory for a clean one, and attaches the sealed commit", async () => {
-    const { repo } = await repoWithRemote();
+  it("takes a working copy that holds only eta's own memory for a clean one", async () => {
+    const repo = await jjRepo();
+    await commitFile(repo, "README.md", "base\n", "base");
     const { store } = await openStore();
     const root = await tempDir("eta-jj-data-");
-    const tool = jjMegamergeTool({
-      jjStore: store,
-      project: (id) =>
-        id === projectId ? { id: projectId, path: repo, machineId } : undefined,
-      transport: () => transport,
-    });
-    const configured = await tool.execute(
-      {
-        action: "configure",
-        projectId,
-        create: true,
-        autoAttachToMegamerge: true,
-      },
-      undefined as never,
-    );
-    expect(configured.isError, JSON.stringify(configured.content)).not.toBe(
-      true,
-    );
-    const megamergeId = store.getProjectConfig(projectId).megamergeChangeId!;
-
     const prepared = await prepare({ repo, root, store, number: 5 });
     const sealed = await commitFile(
       prepared.path,
@@ -666,315 +618,14 @@ jjSuite(`the jj kernel (${jjVersion ?? "no jj"})`, () => {
       jjStore: store,
       taskId: "t5",
     });
-    expect(settled.attached).toBe(true);
     expect(settled.revision.uncommittedWorkingCopy).toBe(false);
     expect(settled.state).toMatchObject({
       headChangeId: sealed.changeId,
       headCommitId: sealed.commitId,
       uncommittedWorkingCopy: false,
-      megamergeChangeId: megamergeId,
     });
     expect(settled.note).toBeUndefined();
-    // The persistent megamerge carries the sealed commit, never the working copy above it.
-    expect(await megamergeParents(transport, repo, megamergeId)).toEqual([
-      sealed.changeId,
-    ]);
     expect(settled.revision.workingCopy?.changeId).not.toBe(sealed.changeId);
-  });
-
-  it("makes an integration workspace above a private megamerge and audits what leaks above it", async () => {
-    const repo = await jjRepo();
-    await commitFile(repo, "README.md", "base\n", "base");
-    const { store } = await openStore();
-    const root = await tempDir("eta-jj-data-");
-    const track1 = await prepare({ repo, root, store, number: 1 });
-    const track2 = await prepare({ repo, root, store, number: 2 });
-    const change1 = await commitFile(
-      track1.path,
-      "one.ts",
-      "one\n",
-      "feat: one",
-    );
-    const change2 = await commitFile(
-      track2.path,
-      "two.ts",
-      "two\n",
-      "feat: two",
-    );
-    await settleJjTaskOnReview({ transport, jjStore: store, taskId: "t1" });
-    await settleJjTaskOnReview({ transport, jjStore: store, taskId: "t2" });
-
-    const integration = await prepare({
-      repo,
-      root,
-      store,
-      number: 3,
-      title: "join tracks",
-      dependencies: ["t1", "t2"],
-    });
-    expect(integration.kind).toBe("integration");
-    expect(integration.megamergeChangeId).not.toBeNull();
-    const megamergeId = integration.megamergeChangeId!;
-    const [megamerge] = await readRevisions(
-      transport,
-      integration.path,
-      megamergeId,
-    );
-    expect(megamerge?.description).toBe(
-      `${PRIVATE_MEGAMERGE_PREFIX}: #3 join tracks`,
-    );
-    expect(megamerge?.empty).toBe(true);
-    expect(megamerge?.conflict).toBe(false);
-    expect([...(megamerge?.parentChangeIds ?? [])].sort()).toEqual(
-      [change1.changeId, change2.changeId].sort(),
-    );
-    expect([...integration.baseChangeIds].sort()).toEqual(
-      [change1.changeId, change2.changeId].sort(),
-    );
-    expect(store.getTask("t3")).toMatchObject({
-      kind: "integration",
-      megamergeChangeId: megamergeId,
-      megamergeOwnedByTask: true,
-    });
-
-    const workingCopy = await readWorkingCopy(transport, integration.path);
-    expect(workingCopy?.empty).toBe(true);
-    expect(workingCopy?.parentChangeIds).toEqual([megamergeId]);
-    const clean = await checkIntegrationCleanliness(
-      transport,
-      integration.path,
-      megamergeId,
-    );
-    expect(clean).toMatchObject({
-      megamergeClean: true,
-      dirty: false,
-      hasConflict: false,
-      strayChangeIds: [],
-    });
-    expect(isAbandonableMegamerge(megamerge!)).toBe(true);
-
-    // A stray commit above the megamerge: M -> C -> @(empty). Both M and @ look empty, so only
-    // the descendant audit can see it.
-    const strayRevision = await writeStrayCommit(integration.path);
-    const dirty = await checkIntegrationCleanliness(
-      transport,
-      integration.path,
-      megamergeId,
-    );
-    expect(dirty.megamergeClean).toBe(true);
-    expect(dirty.dirty).toBe(true);
-    expect(dirty.strayChangeIds).toEqual([strayRevision.changeId]);
-    const reported = await settleJjTaskOnReview({
-      transport,
-      jjStore: store,
-      taskId: "t3",
-    });
-    expect(reported.note).toContain("above the megamerge");
-
-    // Fold the fix into the track that owns it, as the delivery prompt says.
-    await runJj(transport, integration.path, ["edit", strayRevision.changeId]);
-    await runJj(transport, integration.path, [
-      "squash",
-      "--into",
-      change1.changeId,
-      "-u",
-    ]);
-    const fixed = await checkIntegrationCleanliness(
-      transport,
-      integration.path,
-      megamergeId,
-    );
-    expect(fixed).toMatchObject({
-      megamergeClean: true,
-      dirty: false,
-      hasConflict: false,
-      strayChangeIds: [],
-    });
-    expect([...fixed.parentChangeIds].sort()).toEqual(
-      [change1.changeId, change2.changeId].sort(),
-    );
-    const [movedTrack1] = await readRevisions(
-      transport,
-      integration.path,
-      change1.changeId,
-    );
-    expect(movedTrack1?.changeId).toBe(change1.changeId);
-    expect(movedTrack1?.commitId).not.toBe(change1.commitId);
-
-    // A clean removal forgets the workspace, deletes it and abandons only the task-owned M.
-    expect(
-      await removeJjWorkspace(transport, {
-        machineId,
-        projectPath: repo,
-        workspacePath: integration.path,
-        workspaceName: "eta-task-3",
-        kind: "integration",
-        megamergeChangeId: megamergeId,
-        megamergeOwnedByTask: true,
-        projectMegamergeChangeId: null,
-      }),
-    ).toBe("removed");
-    expect(existsSync(integration.path)).toBe(false);
-    // Abandoning M removes the change: reading it back is an error, not an empty log.
-    await expect(readRevisions(transport, repo, megamergeId)).rejects.toThrow(
-      /doesn't exist/,
-    );
-    expect(await readRevisions(transport, repo, change2.changeId)).toHaveLength(
-      1,
-    );
-  });
-
-  it("keeps an integration workspace whose megamerge is dirty instead of removing it", async () => {
-    const repo = await jjRepo();
-    await commitFile(repo, "README.md", "base\n", "base");
-    const { store } = await openStore();
-    const root = await tempDir("eta-jj-data-");
-    const track1 = await prepare({ repo, root, store, number: 1 });
-    const track2 = await prepare({ repo, root, store, number: 2 });
-    await commitFile(track1.path, "one.ts", "one\n", "feat: one");
-    await commitFile(track2.path, "two.ts", "two\n", "feat: two");
-    await settleJjTaskOnReview({ transport, jjStore: store, taskId: "t1" });
-    await settleJjTaskOnReview({ transport, jjStore: store, taskId: "t2" });
-    const integration = await prepare({
-      repo,
-      root,
-      store,
-      number: 3,
-      dependencies: ["t1", "t2"],
-    });
-    await writeStrayCommit(integration.path);
-    expect(
-      await removeJjWorkspace(transport, {
-        machineId,
-        projectPath: repo,
-        workspacePath: integration.path,
-        workspaceName: "eta-task-3",
-        kind: "integration",
-        megamergeChangeId: integration.megamergeChangeId,
-        megamergeOwnedByTask: true,
-      }),
-    ).toBe("kept");
-    expect(existsSync(integration.path)).toBe(true);
-  });
-
-  it("attaches settled tracks to the project's persistent megamerge, under the repo lock", async () => {
-    const { repo } = await repoWithRemote();
-    const { store } = await openStore();
-    const root = await tempDir("eta-jj-data-");
-    const tool = jjMegamergeTool({
-      jjStore: store,
-      project: (id) =>
-        id === projectId ? { id: projectId, path: repo, machineId } : undefined,
-      transport: () => transport,
-    });
-    const configured = await tool.execute(
-      {
-        action: "configure",
-        projectId,
-        create: true,
-        autoAttachToMegamerge: true,
-      },
-      undefined as never,
-    );
-    expect(configured.isError, JSON.stringify(configured.content)).not.toBe(
-      true,
-    );
-    const megamergeId = store.getProjectConfig(projectId).megamergeChangeId;
-    expect(megamergeId).not.toBeNull();
-    const [megamerge] = await readRevisions(transport, repo, megamergeId!);
-    expect(megamerge?.description).toBe(`${PRIVATE_MEGAMERGE_PREFIX}: project`);
-    expect(megamerge?.empty).toBe(true);
-    expect(megamerge?.parentChangeIds).toHaveLength(1);
-
-    const track1 = await prepare({ repo, root, store, number: 1 });
-    const track2 = await prepare({ repo, root, store, number: 2 });
-    const change1 = await commitFile(
-      track1.path,
-      "one.ts",
-      "one\n",
-      "feat: one",
-    );
-    const change2 = await commitFile(
-      track2.path,
-      "two.ts",
-      "two\n",
-      "feat: two",
-    );
-    const [settled1, settled2] = await Promise.all([
-      settleJjTaskOnReview({ transport, jjStore: store, taskId: "t1" }),
-      settleJjTaskOnReview({ transport, jjStore: store, taskId: "t2" }),
-    ]);
-    expect([settled1.attached, settled2.attached]).toEqual([true, true]);
-    expect(
-      [...(await megamergeParents(transport, repo, megamergeId!))].sort(),
-    ).toEqual([change1.changeId, change2.changeId].sort());
-    expect(await hasDivergentChanges(transport, repo)).toBe(false);
-
-    // Removing a task's workspace never abandons the project's persistent megamerge.
-    expect(
-      await removeJjWorkspace(transport, {
-        machineId,
-        projectPath: repo,
-        workspacePath: track1.path,
-        workspaceName: "eta-task-1",
-        kind: "track",
-        megamergeChangeId: megamergeId,
-        megamergeOwnedByTask: false,
-        projectMegamergeChangeId: megamergeId,
-      }),
-    ).toBe("removed");
-    expect(await readRevisions(transport, repo, megamergeId!)).toHaveLength(1);
-
-    // Detaching drops the track from M without deleting the track.
-    expect(
-      await detachFromMegamerge(transport, machineId, repo, megamergeId!, [
-        change1.changeId,
-      ]),
-    ).toEqual([change2.changeId]);
-    expect(await readRevisions(transport, repo, change1.changeId)).toHaveLength(
-      1,
-    );
-
-    // The tool's `attach` puts #1 back, by its task number.
-    const attached = await tool.execute(
-      { action: "attach", projectId, changes: ["#1"] },
-      undefined as never,
-    );
-    expect(attached.isError, JSON.stringify(attached.content)).not.toBe(true);
-    expect(
-      [...(await megamergeParents(transport, repo, megamergeId!))].sort(),
-    ).toEqual([change1.changeId, change2.changeId].sort());
-
-    // Upstream moves; restack fetches it and moves the mutable stacks onto the new trunk.
-    const [beforeM] = await readRevisions(transport, repo, megamergeId!);
-    await runJj(transport, repo, ["new", "trunk()"]);
-    await runJj(transport, repo, ["commit", "-m", "upstream work"]);
-    await runJj(transport, repo, ["bookmark", "set", "main", "-r", "@-"]);
-    await runJj(transport, repo, ["git", "push", "-b", "main"]);
-    expect(await restackProject(transport, machineId, repo)).toEqual({
-      fetched: true,
-      rebased: true,
-    });
-    expect(await hasDivergentChanges(transport, repo)).toBe(false);
-    const [afterM] = await readRevisions(transport, repo, megamergeId!);
-    expect(afterM?.changeId).toBe(megamergeId);
-    expect(afterM?.commitId).not.toBe(beforeM?.commitId);
-    expect([...(afterM?.parentChangeIds ?? [])].sort()).toEqual(
-      [change1.changeId, change2.changeId].sort(),
-    );
-    expect(
-      await readRevisions(transport, repo, `trunk() & ::${megamergeId!}`),
-    ).toHaveLength(1);
-
-    const status = await tool.execute(
-      { action: "status", projectId },
-      undefined as never,
-    );
-    expect(status.isError).not.toBe(true);
-    const statusText = status.content
-      .map((part) => (part.type === "text" ? part.text : ""))
-      .join("\n");
-    expect(statusText).toContain(megamergeId!);
   });
 
   it("finds the repository root and prefix for a project in a subdirectory", async () => {
@@ -1006,15 +657,3 @@ jjSuite(`the jj kernel (${jjVersion ?? "no jj"})`, () => {
     expect(changed).not.toContain(".eta/MEMORY.md");
   });
 });
-
-/**
- * A non-empty commit above the megamerge with a blank `@` on top of it: `M -> C -> @(empty)`.
- * Both `M` and `@` are empty, which is exactly the case a simple emptiness check misses.
- */
-async function writeStrayCommit(workspace: string) {
-  await writeFile(join(workspace, "stray.ts"), `stray ${Date.now()}\n`);
-  await runJj(transport, workspace, ["commit", "-m", "stray fix"]);
-  const [stray] = await readRevisions(transport, workspace, "@-");
-  if (stray === undefined) throw new Error("jj reported no stray commit");
-  return stray;
-}
