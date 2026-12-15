@@ -604,7 +604,7 @@ export async function startHost(options: HostOptions): Promise<Host> {
       // nowhere else, so chat turns, task runs and sessions on a remote machine (which runs a
       // host of its own) all get it: without it every session runs unbound, growing past the
       // provider's window instead of compacting. The threshold is the harness's arithmetic — the
-      // smaller of `window − reserve` and the 64k ceiling (`DEFAULT_MAX_CONTEXT_TOKENS`), which
+      // smaller of `window − reserve` and the 160k ceiling (`DEFAULT_MAX_CONTEXT_TOKENS`), which
       // is what the session's kernel config carries by default.
       compaction: etaCompaction(),
       monthlySummaries: async (schedule) =>

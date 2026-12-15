@@ -59,6 +59,15 @@ const userMsg = (text: string) => ({
   timestamp: 0,
 });
 
+const usageOf = (input: number, output: number) => ({
+  input,
+  output,
+  cacheRead: 0,
+  cacheWrite: 0,
+  totalTokens: input + output,
+  cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, total: 0 },
+});
+
 function fakeSummarizer(
   outcome?: (request: CompactionRequest) => {
     summary: string;
@@ -185,6 +194,84 @@ describe("compactionService signals", () => {
     expect(sent).toContain("cut down");
     expect(sent).not.toContain("x".repeat(2_000));
     big.dispose();
+  });
+
+  it("skips the threshold when a heavy static baseline is what crossed it", async () => {
+    const { summarizer, requests } = fakeSummarizer(() => ({
+      summary: "cut down",
+      retainedTail: [userMsg("kept")],
+    }));
+    // The provider counts 180k input — a system prompt, tool declarations and
+    // memory heavy enough to cross the default 160k ceiling on their own —
+    // while the conversation is two short turns. No cut can trim the baseline,
+    // so compacting again each turn would only spend a request and break the
+    // prompt cache.
+    const s = session(
+      [
+        assistantMessage({ content: [{ type: "text", text: "ran" }] }),
+        assistantMessage({ content: [{ type: "text", text: "recovered" }] }),
+      ],
+      {
+        summarizer,
+        initialTranscript: [
+          userMsg("last exchange"),
+          assistantMessage({
+            content: [{ type: "text", text: "noted" }],
+            usage: usageOf(180_000, 20),
+          }),
+        ],
+      },
+    );
+    s.kernel.inject(userMsg("next turn"));
+    const events: string[] = [];
+    const off = kernelOn(s.kernel.ctx)("compaction:end", (event) => {
+      events.push(`${event.reason}:${event.status}`);
+    });
+    const result = await s.runner.run();
+    off();
+
+    expect(result.error).toBeUndefined();
+    expect(requests).toEqual([]);
+    expect(events).toEqual([]);
+    // The run went out with the history it had, nothing replaced.
+    expect(s.fake.calls).toHaveLength(1);
+    expect(JSON.stringify(s.fake.calls[0]!.context.messages)).toContain(
+      "last exchange",
+    );
+
+    // A person asking, or a request rejected for its size, still compacts.
+    expect(await s.compaction.manual()).toBe(true);
+    expect(await s.compaction.overflow()).toBe(true);
+    expect(requests.map((request) => request.reason)).toEqual([
+      "manual",
+      "overflow",
+    ]);
+    s.dispose();
+  });
+
+  it("still takes the first threshold cut when the conversation itself crossed it", async () => {
+    const { summarizer, requests } = fakeSummarizer(() => ({
+      summary: "cut down",
+    }));
+    // 20k tokens of conversation: past the kept window, so the first cut has
+    // history to act on even though the baseline (170k) stays over the ceiling.
+    const s = session(
+      [assistantMessage({ content: [{ type: "text", text: "after" }] })],
+      {
+        summarizer,
+        initialTranscript: [
+          userMsg("x".repeat(80_000)),
+          assistantMessage({
+            content: [{ type: "text", text: "noted" }],
+            usage: usageOf(190_000, 20),
+          }),
+        ],
+      },
+    );
+    s.kernel.inject(userMsg("carry on"));
+    await s.runner.run();
+    expect(requests.map((request) => request.reason)).toEqual(["threshold"]);
+    s.dispose();
   });
 
   it("checks the threshold at the start of every run, not just the first", async () => {
