@@ -15,8 +15,11 @@ import { assistantMessage } from "@eta/core/testing";
 import { describe, expect, it } from "vitest";
 import {
   calculateContextTokens,
+  canThresholdCompact,
+  compactionThreshold,
   DEFAULT_MAX_CONTEXT_TOKENS,
   estimateContextTokens,
+  estimateMessagesTokens,
   estimateTokens,
   findCutPoint,
   findTurnStartIndex,
@@ -107,6 +110,11 @@ describe("token arithmetic", () => {
     ).toBe(2);
   });
 
+  it("estimates the messages themselves without provider usage", () => {
+    const messages = [userMsg("a".repeat(400)), userMsg("b".repeat(40))];
+    expect(estimateMessagesTokens(messages)).toBe(110);
+  });
+
   it("uses the last assistant usage plus an estimate for what followed", () => {
     const messages = [
       userMsg("a".repeat(400)),
@@ -189,6 +197,111 @@ describe("when to compact", () => {
         enabled: false,
       }),
     ).toBe(false);
+  });
+
+  it("defaults the ceiling to 160k tokens", () => {
+    expect(DEFAULT_MAX_CONTEXT_TOKENS).toBe(160_000);
+    expect(compactionThreshold(1_000_000, DEFAULT_COMPACTION_SETTINGS)).toBe(
+      160_000,
+    );
+    expect(shouldCompact(159_999, 1_000_000, DEFAULT_COMPACTION_SETTINGS)).toBe(
+      false,
+    );
+    expect(shouldCompact(160_001, 1_000_000, DEFAULT_COMPACTION_SETTINGS)).toBe(
+      true,
+    );
+  });
+
+  it("declines a threshold cut when the static baseline alone stays over it", () => {
+    // A heavy static part (system prompt, tool declarations, memory) counted by
+    // usage but absent from the messages: 180k reported input over the 160k
+    // ceiling while the conversation is two short turns.
+    const messages = [
+      userMsg("recent turn"),
+      assistantMessage({
+        content: [{ type: "text", text: "noted" }],
+        usage: usageOf(180_000, 20),
+      }),
+      userMsg("one more"),
+    ];
+    const estimate = estimateContextTokens(messages);
+    const messageTokens = estimateMessagesTokens(messages);
+    expect(messageTokens).toBeLessThan(
+      DEFAULT_COMPACTION_SETTINGS.keepRecentTokens,
+    );
+    expect(estimate.tokens).toBeGreaterThan(DEFAULT_MAX_CONTEXT_TOKENS);
+    expect(
+      canThresholdCompact(
+        estimate,
+        messageTokens,
+        200_000,
+        DEFAULT_COMPACTION_SETTINGS,
+        false,
+      ),
+    ).toBe(false);
+  });
+
+  it("allows the first cut over a heavy baseline, then declines the repeat", () => {
+    // The conversation itself is past the kept window (20k tokens), so the
+    // first cut still has history to replace. After it, the baseline plus the
+    // kept window is over the ceiling again: a repeat would be thrash.
+    const messages = [
+      userMsg("x".repeat(80_000)),
+      assistantMessage({
+        content: [{ type: "text", text: "noted" }],
+        usage: usageOf(190_000, 20),
+      }),
+    ];
+    const estimate = estimateContextTokens(messages);
+    const messageTokens = estimateMessagesTokens(messages);
+    expect(messageTokens).toBeGreaterThan(
+      DEFAULT_COMPACTION_SETTINGS.keepRecentTokens,
+    );
+    expect(
+      canThresholdCompact(
+        estimate,
+        messageTokens,
+        200_000,
+        DEFAULT_COMPACTION_SETTINGS,
+        false,
+      ),
+    ).toBe(true);
+    expect(
+      canThresholdCompact(
+        estimate,
+        messageTokens,
+        200_000,
+        DEFAULT_COMPACTION_SETTINGS,
+        true,
+      ),
+    ).toBe(false);
+  });
+
+  it("keeps compacting while the baseline leaves room under the ceiling", () => {
+    // 40k of static part, 130k of conversation: a cut to the kept window drops
+    // the total from ~170k to ~60k, well under the ceiling.
+    const messages = [
+      userMsg("x".repeat(520_000)),
+      assistantMessage({
+        content: [{ type: "text", text: "noted" }],
+        usage: usageOf(170_000, 20),
+      }),
+    ];
+    const estimate = estimateContextTokens(messages);
+    const messageTokens = estimateMessagesTokens(messages);
+    expect(estimate.tokens).toBeGreaterThan(DEFAULT_MAX_CONTEXT_TOKENS);
+    for (const compactedBefore of [false, true]) {
+      expect(
+        canThresholdCompact(
+          estimate,
+          messageTokens,
+          200_000,
+          DEFAULT_COMPACTION_SETTINGS,
+          compactedBefore,
+        ),
+        String(compactedBefore),
+      ).toBe(true);
+    }
   });
 
   it("fits the kept tail to a small model's window", () => {

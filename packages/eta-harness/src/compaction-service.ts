@@ -28,9 +28,12 @@
  *
  * Failure semantics: a driver that was attached and then has nothing to
  * summarize *with* is a wiring bug, not a quiet no-op. Missing summarizer,
- * missing run, missing model — each throws. `false` means one of two honest
- * answers: "the history still fits" (threshold) or "the summarizer looked and
- * declined" (a summarizer that returns nothing), and "this run already spent
+ * missing run, missing model — each throws. `false` means one of the honest
+ * answers: "the history still fits" (threshold), "a threshold cut cannot get
+ * the context back under the threshold" (`canThresholdCompact` — a static
+ * prompt/tool baseline that stays over it, so compacting every turn would
+ * only cost a request and break the prompt cache), "the summarizer looked and
+ * declined" (a summarizer that returns nothing), or "this run already spent
  * its one overflow recovery". Silence is never an answer.
  */
 
@@ -48,7 +51,9 @@ import type { Context } from "cordis";
 import { kernelEmit, kernelOn } from "@eta/core";
 import { Service } from "cordis";
 import {
+  canThresholdCompact,
   estimateContextTokens,
+  estimateMessagesTokens,
   fitCompactionSettings,
   shouldCompact,
 } from "./estimation";
@@ -176,10 +181,28 @@ export class CompactionService extends Service implements CompactionDriver {
       this.config.read("compaction"),
       model,
     );
-    const estimate = estimateContextTokens(host.readContext());
+    const messages = host.readContext();
+    const estimate = estimateContextTokens(messages);
     if (
       !options.force &&
       !shouldCompact(estimate.tokens, model.contextWindow, settings)
+    )
+      return false;
+    // A threshold cut that cannot bring the context back under the threshold
+    // is skipped (see canThresholdCompact): a static baseline — system prompt,
+    // tool declarations, memory — stays over it, so every turn would compact
+    // again for nothing. The first cut is still taken; manual and overflow are
+    // not gated here.
+    if (
+      !options.force &&
+      reason === "threshold" &&
+      !canThresholdCompact(
+        estimate,
+        estimateMessagesTokens(messages),
+        model.contextWindow,
+        settings,
+        this.journaling.entries().some((entry) => entry.type === "compaction"),
+      )
     )
       return false;
 
@@ -192,7 +215,7 @@ export class CompactionService extends Service implements CompactionDriver {
         ...(options.instructions === undefined
           ? {}
           : { customInstructions: options.instructions }),
-        messages: host.readContext(),
+        messages,
         entries: this.journaling.entries(),
         settings,
         contextWindow: model.contextWindow,

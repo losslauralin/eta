@@ -24,8 +24,13 @@ import type { Entry, MessageEntry } from "@eta/core/session";
  * bill arrives. The ceiling caps how much history any single request may
  * carry, whatever the window says. Override per provider through
  * `settings.maxContextTokens`.
+ *
+ * 160k leaves a session whose system prompt, tool declarations and memory are
+ * heavy (a Captain session freezes at ~74k tokens) room to hold a conversation
+ * between compactions. A 64k ceiling sat under that static part, so every turn
+ * crossed it while the part compaction cannot touch stayed over it.
  */
-export const DEFAULT_MAX_CONTEXT_TOKENS = 64_000;
+export const DEFAULT_MAX_CONTEXT_TOKENS = 160_000;
 
 /** Total context tokens from provider usage. */
 export function calculateContextTokens(usage: Usage): number {
@@ -121,14 +126,22 @@ export function estimateTokens(message: AgentMessage): number {
   }
 }
 
+/** Estimated tokens of the messages themselves, ignoring provider usage. */
+export function estimateMessagesTokens(
+  messages: readonly AgentMessage[],
+): number {
+  let tokens = 0;
+  for (const message of messages) tokens += estimateTokens(message);
+  return tokens;
+}
+
 /** Estimate context tokens for messages, using provider usage when available. */
 export function estimateContextTokens(
   messages: readonly AgentMessage[],
 ): ContextUsageEstimate {
   const usageInfo = getLastAssistantUsageInfo(messages);
   if (usageInfo === undefined) {
-    let estimated = 0;
-    for (const message of messages) estimated += estimateTokens(message);
+    const estimated = estimateMessagesTokens(messages);
     return {
       tokens: estimated,
       usageTokens: 0,
@@ -151,15 +164,13 @@ export function estimateContextTokens(
 }
 
 /**
- * Whether context usage has crossed the compaction threshold: the window's
- * reserve, or the absolute ceiling, whichever comes first.
+ * The context-token ceiling for a model: the window's reserve, or the absolute
+ * ceiling, whichever comes first.
  */
-export function shouldCompact(
-  contextTokens: number,
+export function compactionThreshold(
   contextWindow: number | undefined,
   settings: CompactionSettings,
-): boolean {
-  if (!settings.enabled) return false;
+): number {
   const ceiling = settings.maxContextTokens ?? DEFAULT_MAX_CONTEXT_TOKENS;
   // A model that does not report a window still gets the ceiling: a missing
   // window must not silently switch compaction off.
@@ -169,7 +180,60 @@ export function shouldCompact(
     contextWindow > 0
       ? contextWindow - settings.reserveTokens
       : Number.POSITIVE_INFINITY;
-  return contextTokens > Math.min(windowThreshold, ceiling);
+  return Math.min(windowThreshold, ceiling);
+}
+
+/** Whether context usage has crossed the compaction threshold. */
+export function shouldCompact(
+  contextTokens: number,
+  contextWindow: number | undefined,
+  settings: CompactionSettings,
+): boolean {
+  if (!settings.enabled) return false;
+  return contextTokens > compactionThreshold(contextWindow, settings);
+}
+
+/**
+ * Whether a threshold compaction can undo the pressure that triggered it.
+ *
+ * A cut replaces conversation messages only: what the provider's usage counts
+ * beyond them (system prompt, tool declarations, memory) survives every
+ * compaction, and the kept recent window (`keepRecentTokens`) sits on top of
+ * it. When the messages fit inside that window there is nothing to cut, so a
+ * cut helps only while the baseline alone is under the threshold. When the
+ * messages exceed the window but baseline + kept window already reaches the
+ * threshold, a cut lands at or above the threshold: worth taking once, since
+ * it replaces the history that crossed the threshold, and thrash when
+ * repeated — the next turn crosses the threshold again. `compactedBefore`
+ * tells the two apart.
+ *
+ * `manual()` and `overflow()` do not consult this: a person or a rejected
+ * request is the reason for them.
+ *
+ * `estimate` is the usage-based estimate of the context, `messageTokens` the
+ * estimate of the messages alone (`estimateMessagesTokens`), and
+ * `compactedBefore` whether the journal already holds a compaction.
+ */
+export function canThresholdCompact(
+  estimate: ContextUsageEstimate,
+  messageTokens: number,
+  contextWindow: number | undefined,
+  settings: CompactionSettings,
+  compactedBefore: boolean,
+): boolean {
+  const threshold = compactionThreshold(contextWindow, settings);
+  // Usage counts what the messages do not: the static part of the prompt.
+  const baselineTokens = Math.max(0, estimate.tokens - messageTokens);
+  // The messages fit inside the window a cut would keep: there is nothing to
+  // trim, so a cut helps only while the baseline itself is under the ceiling.
+  if (messageTokens <= settings.keepRecentTokens)
+    return baselineTokens < threshold;
+  // A cut that lands at or above the threshold will be asked for again on the
+  // next turn. The first one is still the answer to the crossed threshold; a
+  // repeat is thrash and is declined.
+  const floorTokens = baselineTokens + settings.keepRecentTokens;
+  if (floorTokens >= threshold) return !compactedBefore;
+  return true;
 }
 
 /** Entries a cut may fall on: user/assistant messages and branch summaries. */
