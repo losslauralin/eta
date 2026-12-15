@@ -6,8 +6,8 @@
  *
  * It reads the sources, so it fails on the merge that brings a stale `git` command back, before
  * any test has to run a repository to find out. It needs no `jj` and no database, which is also
- * its limit: `jj-integration.test.ts` proves the revsets and `jj-wrapper.test.ts` runs the
- * generated wrapper against the real binary.
+ * its limit: `jj-integration.test.ts` proves the revsets and `task-delivery.test.ts` runs the
+ * delivery checks against the real binary.
  */
 import { existsSync } from "node:fs";
 import { readdir, readFile } from "node:fs/promises";
@@ -202,19 +202,15 @@ describe("no backend megamerge", () => {
       "primitives.ts",
       "prompts.ts",
       "store.ts",
-      "wrapper.ts",
     ]);
   });
 });
 
 /**
- * The guarded `jj` a task agent's `PATH` starts with. `jj-wrapper.test.ts` proves its behaviour
- * against the real binary; this only holds the shape a refactor is most likely to lose.
+ * The wrapper is gone, so no agent's `jj` has settings installed for it: what eta sets has to be
+ * one `jj 0.48` knows.
  */
-describe("the guarded wrapper", () => {
-  const wrapperOf = async (): Promise<string> =>
-    await read(join(etaSrc, "tasks", "jj", "wrapper.ts"));
-
+describe("jj settings eta passes", () => {
   it("sets no ui.interactive, which jj 0.48 does not have", async () => {
     const offenders: string[] = [];
     for (const path of await typescript(etaSrc)) {
@@ -223,38 +219,6 @@ describe("the guarded wrapper", () => {
         offenders.push(path.slice(root.length + 1));
     }
     expect(offenders).toEqual([]);
-  });
-
-  it("pins every editor a command can open to an escaped TOML string", async () => {
-    const wrapper = await wrapperOf();
-    // Bare `ui.editor=false` is a type error to jj, and `"false"` is the string it accepts.
-    for (const key of ["ui.editor", "ui.diff-editor", "ui.merge-editor"]) {
-      expect(wrapper).toContain(`--config='${key}="false"'`);
-    }
-    expect(wrapper).toMatch(/JJ_EDITOR=false/);
-    // Clearing it would take the repository's user.name and user.email away with it.
-    expect(wrapper).not.toMatch(/JJ_CONFIG=/);
-  });
-
-  it("refuses what reaches across the repository's workspaces", async () => {
-    const wrapper = await wrapperOf();
-    const arm =
-      wrapper.split("\n").find((line) => line.includes("undo|redo|absorb")) ??
-      "";
-    for (const command of [
-      "undo",
-      "redo",
-      "absorb",
-      "bookmark",
-      "tug",
-      "stack",
-      "stage",
-      "restack",
-    ])
-      expect(arm, `the wrapper stops refusing ${command}`).toContain(command);
-    // The two doors: eta's own calls, and the delivery step's one push.
-    expect(wrapper).toMatch(/ETA_JJ_RAW:-\}" = "1"/);
-    expect(wrapper).toMatch(/ETA_JJ_ALLOW_PUSH/);
   });
 });
 

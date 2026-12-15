@@ -247,7 +247,6 @@ describe("the jj modules", () => {
       "primitives.ts",
       "prompts.ts",
       "store.ts",
-      "wrapper.ts",
     ]);
     for (const file of files) {
       const source = await readFile(join(dir, file), "utf8");
@@ -265,7 +264,7 @@ describe("the jj modules", () => {
     }
   });
 
-  it("invokes jj as eta's own raw, non-interactive call and never forgets default", async () => {
+  it("invokes jj as eta's own non-interactive call and never forgets default", async () => {
     const scripts: string[] = [];
     const recorder = {
       home: "/home/me",
@@ -278,7 +277,7 @@ describe("the jj modules", () => {
     };
     await runJj(recorder, "/repo", ["status"]);
     expect(scripts).toHaveLength(1);
-    expect(scripts[0]).toContain("ETA_JJ_RAW=1");
+    expect(scripts[0]).toContain("GIT_TERMINAL_PROMPT=0");
     expect(scripts[0]).not.toContain("ui.interactive");
 
     // The main workspace is the project's own checkout: forgetting it is refused before any jj

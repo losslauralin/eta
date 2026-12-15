@@ -23,13 +23,9 @@ import { call, say, scriptedModels } from "./support/models";
 import { world } from "./support/world";
 
 const transport = new LocalTransport();
-/**
- * One shell command as eta itself runs it. `jj` here is the host's, not an agent's, so it says so:
- * `ETA_JJ_RAW=1` is the door `runJj` uses, and it is what steps around the guarded wrapper a live
- * product has put first on this process's PATH (`src/tasks/jj/wrapper.ts`).
- */
+/** One shell command as eta itself runs it: the system `jj`, with a timeout. */
 const sh = async (cmd: string): Promise<string> => {
-  const r = await transport.run(`export ETA_JJ_RAW=1\n${cmd}`, {
+  const r = await transport.run(cmd, {
     timeoutMs: 30_000,
   });
   if (r.code !== 0) throw new Error(r.stderr);

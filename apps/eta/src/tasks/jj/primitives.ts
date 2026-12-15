@@ -22,12 +22,9 @@ import { shellQuote } from "@eta/ssh";
 /** Flags every invocation carries: no pager, no colour, no question a model cannot answer. */
 const BASE_ARGS = ["--no-pager", "--color=never"];
 
-/**
- * Environment injected into every command: nothing may stop and wait for a human, and the
- * invocation is marked as eta's own raw call (`ETA_JJ_RAW=1`) rather than a user's interactive one.
- */
+/** Environment injected into every command: nothing may stop and wait for a human. */
 const JJ_ENV =
-  "GIT_TERMINAL_PROMPT=0 GCM_INTERACTIVE=never JJ_OP_HOSTNAME=eta-host ETA_JJ_RAW=1";
+  "GIT_TERMINAL_PROMPT=0 GCM_INTERACTIVE=never JJ_OP_HOSTNAME=eta-host";
 
 const DEFAULT_TIMEOUT_MS = 25_000;
 

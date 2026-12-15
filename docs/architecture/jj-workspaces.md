@@ -4,12 +4,13 @@ In this fork a task's workspace is a **`jj` workspace**, not a `git` worktree: o
 no bookmark, and the project's own checkout untouched. This document is the fork's account of that
 kernel — who may move which `@`, how a task's parents are decided, what `done` and `requireDone`
 mean for code, where the produced change is found, what happens when an upstream is reworked, and
-what a task agent's `jj` may not do. It is the truth source for the fork; upstream's
+what a task agent is told its `jj` must not do. It is the truth source for the fork; upstream's
 [Tasks](tasks.md) still describes the git worktree world and the fork does not change it.
 
 The code is `apps/eta/src/tasks/jj/`: `primitives.ts` (every `jj` invocation), `lifecycle.ts`
 (workspaces, parents, settlement), `store.ts` (the two tables), `prompts.ts` (what an executor is
-told), `wrapper.ts` (the guarded `jj` an agent's `PATH` starts with). The seam upstream code calls
+told). There is no wrapper: every session runs the system `jj` from `PATH` (see [No wrapper](#no-wrapper)).
+The seam upstream code calls
 is `apps/eta/src/tasks/workspace.ts`: the names it has always used (`prepareWorktree`,
 `removeWorktree`, `undelivered`, `workspaceChooser`) are kept, and each delegates to the kernel. No
 wire action, payload or card carries jj vocabulary beyond the `branch` label the task already had.
@@ -35,12 +36,12 @@ wire action, payload or card carries jj vocabulary beyond the `branch` label the
 
 ## Who may move `@`
 
-| Entity                     | Its `@`                                | Rules                                                                                                                                                                                                                                                                                                                                          |
-| -------------------------- | -------------------------------------- | ---------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
-| The user and a group agent | the project's own checkout (`default`) | They are the only ones who may move it. eta's backend never does: every topology, base and `heads(...)` read it makes against the checkout passes `--ignore-working-copy`.                                                                                                                                                                     |
-| A task's executor agent    | its own `eta-task-<number>` workspace  | One `@` per task, advancing in one direction: it produces its own change and may not absorb, amend or rewrite an upstream change. Sealing and conflict detection run **in the workspace** (no `--ignore-working-copy`), so they see what is on disk. Its subprocesses run under the guarded wrapper (see [Guarded wrapper](#guarded-wrapper)). |
-| eta's own `jj` calls       | the same workspace, through `runJj`    | `ETA_JJ_RAW=1`, `--no-pager --color=never`, a fixed timeout, and the repository lock.                                                                                                                                                                                                                                                          |
-| A human terminal           | anything                               | The native `jj`, unwrapped: `megamerge`, `absorb`, `op restore`, `git push` are all theirs to use (see [In a terminal](#in-a-terminal-as-a-human)).                                                                                                                                                                                            |
+| Entity                     | Its `@`                                | Rules                                                                                                                                                                                                                                                                                                                      |
+| -------------------------- | -------------------------------------- | -------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| The user and a group agent | the project's own checkout (`default`) | They are the only ones who may move it. eta's backend never does: every topology, base and `heads(...)` read it makes against the checkout passes `--ignore-working-copy`.                                                                                                                                                 |
+| A task's executor agent    | its own `eta-task-<number>` workspace  | One `@` per task, advancing in one direction: it produces its own change and may not absorb, amend or rewrite an upstream change. Sealing and conflict detection run **in the workspace** (no `--ignore-working-copy`), so they see what is on disk. Its subprocesses run the system `jj` (see [No wrapper](#no-wrapper)). |
+| eta's own `jj` calls       | the same workspace, through `runJj`    | `--no-pager --color=never`, non-interactive environment, a fixed timeout, and the repository lock.                                                                                                                                                                                                                         |
+| A human terminal           | anything                               | The native `jj`, unwrapped: `megamerge`, `absorb`, `op restore`, `git push` are all theirs to use (see [In a terminal](#in-a-terminal-as-a-human)).                                                                                                                                                                        |
 
 `default` is protected in code: `forgetWorkspace` refuses the name `default` before `jj` is asked,
 so no code path can take the project's own checkout out of its repository.
@@ -191,7 +192,8 @@ it (they follow change ids; only commit ids move).
 ## Upstream rework, divergence and races
 
 - **One operation log per repository.** Every workspace shares it, so `op restore`, `undo`, `redo`
-  and `absorb` are repository-wide and are not commands an agent may run; the wrapper refuses them.
+  and `absorb` are repository-wide and are not commands an agent may run; the executor briefs say
+  so, and there is no wrapper enforcing it (see [No wrapper](#no-wrapper)).
 - **Divergence is a hard stop.** `lookupChanges`, `captureTaskRevision` and `businessHeads` all
   detect a change id with several commits and fail with an actionable message (`jj evolog`,
   `jj log -r 'divergent()'`, `jj describe`/`jj rebase` to settle it). Nothing picks a commit on the
@@ -209,52 +211,25 @@ it (they follow change ids; only commit ids move).
   exists to prevent). It is re-entrant, so a locked primitive may be called from inside another.
   `JJ_OP_HOSTNAME=eta-host` marks the operations eta made, for `jj op log`.
 
-## Guarded wrapper
+## No wrapper
 
-`jjWrapperScript` (`wrapper.ts`) generates a POSIX `sh` script, and `eta-host` installs it itself:
-on every start it writes the script to `<dataDir>/agent-bin/jj` (`installJjWrapper`, atomically,
-mode `0755`, skipped when the text is already there) and puts that directory first on its own
-`PATH` (`prependPathEntry`), which the sessions it spawns inherit — the entry is taken off again
-when the product closes. No packaging installs it, so a host started from a checkout is guarded
-too; Windows has no `sh` to run it and keeps the `PATH` it had. The script finds the real `jj` as
-the first `jj` on `PATH` that is not one of these wrappers: its own directory, and every other
-copy (two hosts on one `PATH` would otherwise hand a call back and forth for good). Humans never run it, and eta's own calls do not
-either: `runJj` sets `ETA_JJ_RAW=1`, which `exec`s the binary unchanged.
+There is no guarded `jj` wrapper and the host does not touch its own `PATH`. Every shell the host
+spawns — a group chat, Captain, a task agent, another project, a terminal — resolves the system
+`jj` on `PATH`, the same binary a human runs. Eta's own calls (`runJj`) also run it, as
+`--no-pager --color=never` with `GIT_TERMINAL_PROMPT=0 GCM_INTERACTIVE=never`, a fixed timeout and
+`JJ_OP_HOSTNAME=eta-host`.
 
-Why it exists: an agent that runs `jj undo` or `jj op restore` rewrites the operation log of every
-workspace in the repository at once, an `absorb` rewrites an upstream change a sibling task sits
-on, and a `jj describe` with no message opens an editor no headless agent can answer.
+Earlier builds generated a POSIX `sh` wrapper at `<dataDir>/agent-bin/jj` and put that directory
+first on the host's `PATH`. It was removed: the PATH prefix and the `ETA_JJ_RAW=1` escape were
+global, the escape was readable by any agent, and the guard mostly produced noise in ordinary and
+cross-project sessions (for example refusing `jj git init --colocate`). On startup the host now
+deletes a leftover `<dataDir>/agent-bin/jj` **only** when its header carries the old wrapper mark
+(`eta's guarded jj, generated by`), and removes `agent-bin` only when that leaves the directory
+empty; no other file under the data directory is touched.
 
-The guard walks the global options (`-R`/`--repository`, `--config`, `--config-file`, `--at-op`,
-`--at-operation`, `--color` take a value; `--flag=value` and `-R/path` are attached; an unknown
-option is refused) so the subcommand cannot hide behind one, then reads the subcommand and its
-first argument:
-
-| Command                                                                       | Refused                                                                           | Allowed                        |
-| ----------------------------------------------------------------------------- | --------------------------------------------------------------------------------- | ------------------------------ |
-| `op`, `operation`                                                             | everything else (`restore`, `revert`, `abandon`, …)                               | `log`, `show`                  |
-| `workspace`                                                                   | `add`, `forget`, `rename`                                                         | `list`, `update-stale`, `root` |
-| `git`                                                                         | `push` unless `ETA_JJ_ALLOW_PUSH=1`; `fetch`, `import`, `export`, `init`, `clone` | the rest                       |
-| `undo`, `redo`, `absorb`, `bookmark`, `b`                                     | always                                                                            | —                              |
-| the user's stacking aliases (`u`, `tug`, `stack`, `stage`, `restack`, `sync`) | always                                                                            | —                              |
-
-Every allowed command runs with the editors pinned shut:
-
-```sh
-JJ_EDITOR=false
-exec "$REAL_JJ" --no-pager --color=never \
-  --config='ui.editor="false"' \
-  --config='ui.diff-editor="false"' \
-  --config='ui.merge-editor="false"' "$@"
-```
-
-`"false"` is a TOML **string**: jj 0.48 rejects the bare boolean as "editor exited with an error",
-and there is no `ui.interactive` setting to set (see `jj-wrapper.test.ts`, which runs the real
-`jj 0.48` against the generated script). `JJ_CONFIG` is deliberately left alone so the repository's
-`user.name` and `user.email` survive.
-
-`ETA_JJ_ALLOW_PUSH=1` is the delivery step's door, set for one command, not a state an agent may
-declare on its own initiative.
+Repository-wide rewrites (`jj op restore`, `jj undo`, `jj absorb`, moving bookmarks shared across
+workspaces) are still against the rules for a task agent, but they are enforced by the executor's
+instructions, not by intercepting the command.
 
 ## State
 
@@ -289,7 +264,8 @@ jj abandon @
 
 `jj absorb` (fold a fix into the right change), `jj op log` / `jj op restore` (undo an operation),
 `jj evolog` (what a change used to be), `jj bookmark` and `jj git push` are all available to a human
-and all refused to an agent for the same reason: every one of them reaches across workspaces.
+in their terminal. Agents run the same native `jj`, but their briefs tell them not to reach across
+workspaces with repository-wide rewrites (see [No wrapper](#no-wrapper)).
 
 ## Upstream `docs/architecture/tasks.md`, side by side
 
@@ -316,9 +292,8 @@ fails before any test runs a repository. It enforces: no bare `git` command unde
 (and the tables made with `CREATE TABLE IF NOT EXISTS` in `store.ts`); `.jj` skipped everywhere
 `.git` is (places, the file list, the file watch) and a `.gitignore` whose `node_modules` entry
 works in a jj workspace; no `ui.interactive`; no `megamerge` anywhere in the host's sources and the
-kernel limited to the five modules v2 left; `wrapper.ts` still generated with its interception
-table and its two doors; and `workspace.ts` still a seam that delegates.
+kernel limited to the four modules v2 left; and `workspace.ts` still a seam that delegates.
 
 Its limits, so nobody trusts it further than it goes: it is a source-text guard. It does not prove
 the revsets are right — `jj-integration.test.ts` does that against a real `jj`, and
-`jj-wrapper.test.ts` runs the generated wrapper against the real binary.
+`task-delivery.test.ts` runs the delivery checks against it.
