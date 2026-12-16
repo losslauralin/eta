@@ -15,6 +15,11 @@ import { join } from "node:path";
 import { LocalTransport, shellQuote } from "@eta/ssh";
 import { afterEach, beforeEach, describe, expect, it } from "vitest";
 import { jjUndelivered } from "../src/tasks/jj/lifecycle";
+import {
+  jjDelivering,
+  jjUndeliveredNote,
+  jjUpstreamNotice,
+} from "../src/tasks/jj/prompts";
 import { JjStore } from "../src/tasks/jj/store";
 import { undeliveredNote } from "../src/tasks/runner";
 import { undelivered } from "../src/tasks/workspace";
@@ -112,6 +117,112 @@ describe("what a workspace has not delivered", () => {
   it("gives nothing for a directory that is not a jj workspace, or is not there", async () => {
     expect(await undelivered(transport, dir)).toBeNull();
     expect(await undelivered(transport, join(dir, "nowhere"))).toBeNull();
+  });
+});
+
+describe("what an executor is told about isolation", () => {
+  const state = {
+    workspaceName: "eta-task-1",
+    workspacePath: "/w/task-1",
+    baseChangeIds: ["base"],
+    headChangeId: "head",
+  };
+  const pushConfig = {
+    projectId: "p",
+    defaultBaseRevset: "trunk()",
+    setupCommand: null,
+    requireRemotePush: true,
+    updatedAt: 0,
+  };
+  const first = jjDelivering("eta/task-1", false, false, state);
+  const rework = jjDelivering("eta/task-1", false, true, state);
+  const local = jjDelivering(null, false, false, undefined);
+
+  it("gives a worktree executor the four isolation guardrails", () => {
+    for (const text of [first, rework]) {
+      // Main line and landing are not the task workspace's.
+      expect(text).toContain("isolated task workspace (`eta-task-<N>`)");
+      expect(text).toContain(
+        "never move or rewrite `main`, `trunk()` or any shared bookmark",
+      );
+      expect(text).toContain("never run landing here");
+      // No absorb and no rewriting ancestors or another task's commits.
+      expect(text).toContain("Never run `jj absorb`");
+      expect(text).toContain(
+        "`jj rebase` over ancestors or another task's commit",
+      );
+      // Other workspaces and the main checkout's `default@` are off-limits.
+      expect(text).toContain(
+        "`jj workspace add`, `jj workspace forget`, `jj workspace rename`",
+      );
+      expect(text).toContain("`default@`");
+      // Nothing injects `JJ_EDITOR=false` any more, so every command runs
+      // non-interactively.
+      expect(text).toContain("--no-pager --color=never");
+      expect(text).toContain("never use `-i`");
+      expect(text).toContain("without `-m`");
+    }
+  });
+
+  it("leaves a local task out of the worktree-only isolation rules", () => {
+    expect(local).toContain("Never run a bare `git` command");
+    expect(local).toContain("Never rewrite history repo-wide");
+    expect(local).not.toContain("isolated task workspace");
+    expect(local).not.toContain("eta-task-<N>");
+    expect(local).not.toContain("`jj absorb`");
+    expect(local).not.toContain("`default@`");
+  });
+
+  it("drops the merge backdoor and allows only this task's own bookmark on push", () => {
+    const push = jjDelivering("eta/task-1", false, false, state, pushConfig);
+    const localPush = jjDelivering(null, false, false, undefined, pushConfig);
+    for (const text of [push, localPush]) {
+      expect(text).not.toContain("unless the task says to");
+      expect(text).not.toContain("do not merge unless");
+    }
+    expect(push).toContain("new bookmark of this task's own `@-`");
+    expect(push).toContain("`jj git push -c @-`");
+    expect(push).toContain("`jj bookmark create <name> -r @-`");
+    expect(push).toContain(
+      "never move, rewrite or push over `main`, `trunk()` or any other shared bookmark",
+    );
+    expect(push).toContain("do not run landing");
+    expect(localPush).toContain(
+      "never move `main`, `trunk()` or any shared bookmark",
+    );
+    expect(first).toContain(
+      "never merge and never move `main`, `trunk()` or any shared bookmark",
+    );
+  });
+
+  it("keeps .eta/ out of a first delivery and an undelivered workspace", () => {
+    expect(first).toContain("`-- ~.eta`");
+    expect(first).toContain("`jj show -r @- --stat`");
+    expect(rework).toContain("`-- ~.eta`");
+    const note = jjUndeliveredNote(
+      {
+        hasConflict: false,
+        conflictFiles: [],
+        uncommitted: true,
+        changes: 1,
+        changed: ["a.txt"],
+        hasRemote: false,
+        unpushed: 0,
+        headChangeId: null,
+        headCommitId: null,
+      },
+      "/w/task-1",
+    );
+    expect(note).toContain("`-- ~.eta`");
+    expect(note).toContain("`jj show -r @- --stat`");
+    expect(note).toContain("`.eta/`");
+  });
+
+  it("says an in_review dependent is refreshed, not left where it is", () => {
+    const notice = jjUpstreamNotice([{ number: 7, status: "in_review" }]) ?? "";
+    expect(notice).toContain("`jj workspace update-stale`");
+    expect(notice).toContain("refreshes its workspace onto the new commit");
+    expect(notice).not.toContain("stays where it is");
   });
 });
 
@@ -358,5 +469,50 @@ describe("a task that waits for another's report", () => {
     );
     expect(existsSync(join(started.workspacePath, "from-r1.txt"))).toBe(true);
     expect(results).toHaveLength(2);
+  });
+});
+
+describe("coordinator task tools state the worktree landing boundary", () => {
+  it("tells draft_task, create_task and comment_task to keep landing in the main checkout", async () => {
+    const { models } = scriptedModels(() => say("ok"));
+    const w = await world({ models, tasks: { runs: false } });
+    const ada = await w.agent("Ada");
+    const project = await w.project();
+    const group = await w.group(project.id, [ada.id]);
+    const tools = new Map(
+      w.host.product.sessionHooks
+        .sessionTools({
+          meta: {
+            id: "conv-isolation-session",
+            createdAt: 0,
+            cwd: project.path,
+            agentId: ada.id,
+            conversationId: group.id,
+          },
+          session: undefined as never,
+        })
+        .map((tool) => [tool.name, tool] as const),
+    );
+    for (const name of ["draft_task", "create_task", "comment_task"]) {
+      const description = tools.get(name)?.description ?? "";
+      expect(description, name).toContain("`workspace: worktree`");
+      expect(description, name).toContain("isolated jj workspace");
+      expect(description, name).toContain(
+        "do not tell its executor to move `main` or a shared bookmark",
+      );
+      expect(description, name).toContain("run landing there");
+      expect(description, name).toContain(
+        "landing belongs in the project's main checkout",
+      );
+      expect(description, name).toContain(
+        "This applies only to `worktree` tasks",
+      );
+      expect(description, name).toContain(
+        "`local` tasks work in the project directory itself",
+      );
+      expect(description, name).toContain(
+        "ordinary repository operations (such as `jj git init`) are unaffected",
+      );
+    }
   });
 });

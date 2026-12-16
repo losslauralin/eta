@@ -39,13 +39,25 @@ export interface JjUndelivered {
 const list = (values: readonly string[]): string =>
   values.length === 0 ? "none recorded" : values.join(", ");
 
-/** The rules every workspace block ends with. */
-const guardrails = (): string[] => [
+/**
+ * The rules every workspace block ends with. `isolated` is true only for a task's own `eta-task-<N>`
+ * `worktree` workspace; a `local` task works in the project directory itself and is not given the
+ * isolation-only rules.
+ */
+const guardrails = (isolated: boolean): string[] => [
   "Rules of this workspace, which the platform does not relax:",
   "- Use `jj` for everything. Never run a bare `git` command, even when the repository is colocated: `jj` owns the working copies and a stray index write corrupts them.",
   "- Never rewrite history repo-wide (an operation-level undo or restore). Every workspace of this repository shares one operation log, and other tasks are working in it.",
   "- Never run stacking or aliasing commands (the user's `jj` config aliases). Use the `jj` subcommands the delivery instructions name.",
   "- Keep the change this task produced at a stable change id: `jj commit` first, `jj squash` on rework, and never amend `@-` into `@`.",
+  ...(isolated
+    ? [
+        "- This is an isolated task workspace (`eta-task-<N>`): never move or rewrite `main`, `trunk()` or any shared bookmark that is not this task's own, and never run landing here. Landing happens in the project's main checkout, not in this workspace.",
+        "- Never run `jj absorb`, and never run `jj rebase` over ancestors or another task's commit: only this task's own change is yours to rewrite.",
+        "- Never manage other workspaces (`jj workspace add`, `jj workspace forget`, `jj workspace rename`) and never operate on the main checkout's `default@` from here.",
+        '- Run every `jj` command non-interactively: pass `--no-pager --color=never`, never use `-i`, and never run an editor-blocking command without `-m` (for example `jj commit -m "<summary>"`); no editor wrapper is installed for you.',
+      ]
+    : []),
 ];
 
 /**
@@ -89,13 +101,18 @@ export function jjDelivering(
     return lines.join("\n");
   }
 
+  const isolated = branch !== null;
   if (projectConfig?.requireRemotePush !== true) {
     lines.push(
-      "Finish locally: do not push to a remote and do not open a pull request. The user reviews the change in this workspace, and the summary says which change id holds it.",
+      isolated
+        ? "Finish locally: do not push to a remote and do not open a pull request. In this isolated task workspace, never merge and never move `main`, `trunk()` or any shared bookmark — landing stays in the project's main checkout. The user reviews the change in this workspace, and the summary says which change id holds it."
+        : "Finish locally: do not push to a remote and do not open a pull request. Do not merge and do not move `main`, `trunk()` or any shared bookmark. The user reviews the change in this workspace, and the summary says which change id holds it.",
     );
   } else {
     lines.push(
-      "This project requires the change to reach a remote. Push it (a bookmark of its own) and put the bookmark's name in the summary; do not merge unless the task says to.",
+      isolated
+        ? "This project requires the change to reach a remote. Only create and push a new bookmark of this task's own `@-` (for example `jj git push -c @-`, or `jj bookmark create <name> -r @-` then `jj git push --bookmark <name>`) and put the bookmark's name in the summary; never move, rewrite or push over `main`, `trunk()` or any other shared bookmark, never merge, and do not run landing in this isolated task workspace."
+        : "This project requires the change to reach a remote. Push it (a bookmark of its own) and put the bookmark's name in the summary; never move `main`, `trunk()` or any shared bookmark, and do not merge.",
     );
   }
 
@@ -106,11 +123,11 @@ export function jjDelivering(
     );
   } else {
     lines.push(
-      '- Write the change in `@` and verify it there (run the cheap checks the task names), then seal it with `jj commit -m "<concise summary>"`. That leaves the deliverable in `@-` with a stable change id and `@` blank, which is what downstream tasks are built on.',
+      '- Write the change in `@` and verify it there (run the cheap checks the task names), then seal it with `jj commit -m "<concise summary>"`. That leaves the deliverable in `@-` with a stable change id and `@` blank, which is what downstream tasks are built on. Keep eta\'s own `.eta/` memory out of the change: pass `-- ~.eta` to `jj commit`, and check `jj show -r @- --stat` lists no `.eta/` path so it never lands in what the user reviews.',
       "- Your result is the change `@-` after that commit; say its change id and what you verified in the summary, then call finish_task.",
     );
   }
-  lines.push("", ...guardrails());
+  lines.push("", ...guardrails(isolated));
   return lines.join("\n");
 }
 
@@ -185,7 +202,7 @@ export function jjUpstreamNotice(
     "## Tasks built on this one",
     "",
     `${list} sit on this task's change. Rework it in place as you normally would (\`jj squash -- ~.eta\`), but do not reach into their workspaces: none of them is yours to repair.`,
-    "A dependent that is running keeps its own working copy: eta tells it that its base moved instead of rewriting it under its feet. A dependent in review gets a note and stays where it is until its executor looks.",
+    "A dependent that is running keeps its own working copy: eta tells it that its base moved instead of rewriting it under its feet. A dependent in review is not running, so eta refreshes its workspace onto the new commit (`jj workspace update-stale`) and leaves it a note to re-check what it reported against the new base.",
     "If you need to know whether a rewrite went wrong, `jj evolog -r <change>` is the local record; do not run `jj workspace update-stale` outside this workspace, and never rewrite history repo-wide.",
   ].join("\n");
 }
@@ -201,10 +218,12 @@ export function jjUndeliveredNote(
         : `- The workspace has unresolved conflicts at ${found.conflictFiles.join(", ")}: resolve them in \`@\` (\`jj resolve --list\` must print nothing after that) and fold the result into the change before you finish.`,
     );
   if (found.uncommitted) {
+    const keepEtaOut =
+      " Keep eta's own `.eta/` memory out of the change: pass `-- ~.eta` when sealing, and check `jj show -r @- --stat` lists no `.eta/` path.";
     lines.push(
       found.changes === 0
-        ? `- \`@\` in ${path} still holds changes that were never sealed: run \`jj commit -m "<summary>"\` (first delivery) or \`jj squash\` (rework) so the result is in \`@-\` with a stable change id.`
-        : `- \`@\` in ${path} holds ${found.changes === 1 ? "1 unsealed change" : `${found.changes} unsealed changes`} (${found.changed.join(", ")}${found.changes > found.changed.length ? ", …" : ""}): seal it with \`jj commit -m "<summary>"\` (first delivery) or \`jj squash\` (rework) so the result is in \`@-\` with a stable change id.`,
+        ? `- \`@\` in ${path} still holds changes that were never sealed: run \`jj commit -m "<summary>"\` (first delivery) or \`jj squash\` (rework) so the result is in \`@-\` with a stable change id.${keepEtaOut}`
+        : `- \`@\` in ${path} holds ${found.changes === 1 ? "1 unsealed change" : `${found.changes} unsealed changes`} (${found.changed.join(", ")}${found.changes > found.changed.length ? ", …" : ""}): seal it with \`jj commit -m "<summary>"\` (first delivery) or \`jj squash\` (rework) so the result is in \`@-\` with a stable change id.${keepEtaOut}`,
     );
   }
   if (found.unpushed > 0) {

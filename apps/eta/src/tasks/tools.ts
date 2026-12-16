@@ -159,6 +159,19 @@ function routeSaid(
   return ` It goes to ${names.join(", ")}.`;
 }
 
+/**
+ * What a coordinator-side task tool says about an isolated `worktree` task: that workspace only
+ * produces its own change, so landing and `main`/shared-bookmark moves stay in the main checkout.
+ * Limited to `worktree`: a `local` task works in the project directory itself, and ordinary
+ * repository operations (such as `jj git init`) are unaffected.
+ */
+const WORKTREE_LANDING_NOTE =
+  " A task with `workspace: worktree` runs in an isolated jj workspace (`eta-task-<N>`) that only " +
+  "produces its own change: do not tell its executor to move `main` or a shared bookmark, or to " +
+  "run landing there — landing belongs in the project's main checkout. This applies only to " +
+  "`worktree` tasks: `local` tasks work in the project directory itself, and ordinary repository " +
+  "operations (such as `jj git init`) are unaffected.";
+
 /** What the tools need to know about the places tasks run in. */
 export interface WorkspaceChoice {
   /**
@@ -539,7 +552,8 @@ function conversationTools(
       "who knows nothing else, and put what you have established in `decided`. This is how work " +
       "leaves a conversation: `create_task` is for when the user named a task themselves. " +
       "By default a confirmed draft starts at once; give `status: backlog` for work to plan now " +
-      "and leave for the user to start, which puts it on the board without running it.",
+      "and leave for the user to start, which puts it on the board without running it." +
+      WORKTREE_LANDING_NOTE,
     parameters: Type.Object({
       title: Type.String({
         description: "A short title for this piece of work",
@@ -632,7 +646,8 @@ function conversationTools(
       "Create a task on the board at once, linked to this conversation, and start on it: the " +
       "executor (you, or `assignee` if specified) runs it in a fresh session that does not see " +
       "this conversation. Drafting first is the rule, not a suggestion: unless the user named the " +
-      "task themselves, propose it with `draft_task` and let the user decide.",
+      "task themselves, propose it with `draft_task` and let the user decide." +
+      WORKTREE_LANDING_NOTE,
     parameters: Type.Object({
       title: Type.String({ description: "A short title" }),
       description: Type.Optional(
@@ -796,7 +811,7 @@ function conversationTools(
       `Comment on a task. The comment is on its timeline and in its card, and if a run of its ` +
       `executor is working it reads the comment and carries on with it. ${COMMENT_ROUTING} ${
         ARCHIVED_RULE
-      }`,
+      }${WORKTREE_LANDING_NOTE}`,
     parameters: Type.Object({
       task: Type.String({ description: "The task's number (12 or #12) or id" }),
       body: Type.String({ description: "What to say" }),
